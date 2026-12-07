@@ -91,6 +91,7 @@ Only opaque member receipts (group public ID + random bearer token + save time) 
 - group_members.withdrawn_at / withdrawn_by (migration 004): when and by whom (MEMBER or ADMIN) the pledge was withdrawn; cleared when the same row pledges again. Migration 004 marks earlier withdrawals as MEMBER (only receipts could withdraw then); their time stays NULL.
 - Migration 017 adds reason EXPIRED: a pledge in an expired group that the customer did not reconfirm before the store owner reopened the group. It is kept as an expired, unconfirmed commitment (dated at the group's expiry, original cart kept), never shown as a withdrawal or a removal, exported as `EXPIRED_UNCONFIRMED`. `member_reconfirmations` records each explicit customer reconfirmation; `delivery_groups.reopened_count` / `last_reopened_at` count reopens. Manual rollback (refuses once the feature was used): `ops/rollback-017-group-renewals.sql`.
 - `consent_at` (migration 007) is the customer's consent to the card charge (Cardcom flows only). It is always NULL in groups without online payment and is not enrollment consent.
+- group_payment_charges payment-record claims (migration 024): claim id/time, durable send intent, attempts, review code and last outcome, guarded by checks and the `group_payment_charges_sync_transition` trigger (see "Payment record in Shopify"). Manual rollback: `ops/rollback-024-payment-sync-claims.sql` (removes the rules, keeps the history columns), refused while any row is SYNCING, SYNC_UNKNOWN or SYNC_REVIEW or has an open intent; run it before deploying the older release, under a pause. Not recommended: a release before 024 sends for every not-SYNCED row without a claim.
 - request_limits: HMAC IP bucket identifiers and expiring counters.
 - member_tokens (migration 006): device receipts, SHA-256 hashes only. One row per join receipt (backfilled for every existing member) plus one per successful recovery, so several devices stay signed in to the same membership. group_members.token_hash keeps the join receipt and is still accepted, so joins written during a rolling deploy keep working; a revoked member_tokens row always wins (nothing revokes yet).
 - member_recovery_challenges (migration 006): one-time codes as HMAC(SESSION_SECRET) hashes, attempts, expiry, single-use state, and HMAC identifiers of the submitted details and the client IP for limits. member_id is NULL when nothing matched (such a challenge can never verify). Deleted after 24 hours.
@@ -374,11 +375,20 @@ Off by default (`CARDCOM_ENABLED` unset or `false`): nothing above changes. With
    - no CVV.
 
    Expired cards or tokens are not sent.
-3. **Payment record in Shopify** (after SUCCEEDED; `shopify_payment_state NOT_STARTED → SYNCED | SYNC_REQUIRED`):
-   - `orderCreateManualPayment` (payment method "Cardcom (Group Delivery)", processedAt = charge time) records the full outstanding amount, so the order shows Paid. It is not routed through the storefront's Cardcom checkout provider.
+3. **Payment record in Shopify** (after SUCCEEDED; `shopify_payment_state`, migration 024: `NOT_STARTED | SYNC_REQUIRED → SYNCING → SYNCED | SYNC_REQUIRED | SYNC_UNKNOWN | SYNC_REVIEW`):
+   - `orderCreateManualPayment` (processedAt = charge time, **no payment method name**) records the full outstanding amount, so the order shows Paid. It is not routed through the storefront's Cardcom checkout provider. A name must be one of the store's manual payment methods, otherwise Shopify refuses it (`GATEWAY_NOT_FOUND`); the production store has none for Cardcom, so the name is omitted and Shopify records its default manual method (the development store showed gateway `manual`; Shopify's documentation calls the default "Other"). **Accounting:** in Shopify these payments are not labelled Cardcom; identify them by the order tags `cardcom-tx-<Cardcom transaction id>` and `gd-charge-<charge reference>`, and reconcile against Cardcom's report. Whether a store with an active custom manual method (e.g. cash) labels them differently is not verified.
    - Then `tagsAdd` adds `cardcom-tx-<transaction id>`.
-   - It first reads the order and skips the payment record when it is already PAID with nothing outstanding, so repeating it never pays twice.
-   - It is SYNCED only after re-reading `displayFinancialStatus = PAID` and `totalOutstandingSet = 0`; otherwise SYNC_REQUIRED.
+   - `orderCreateManualPayment` has no documented idempotency (Admin API 2026-10), so each attempt is claimed in the database first (`SYNCING`, a fresh claim id, lease 5 minutes). Every later write of the attempt is fenced by that claim id: a worker whose claim expired (or another instance) changes nothing.
+   - It reads the order first: already PAID with nothing outstanding → tag → SYNCED, nothing sent. Not a plain unpaid order for exactly the charged amount (canceled, another financial status, an existing transaction, a different outstanding amount) → `SYNC_REVIEW`, nothing sent. Read failure → `SYNC_REQUIRED`.
+   - Before the request, a send intent is committed under the claim (`shopify_sync_intent_open`, `shopify_sync_intent_id`, `shopify_sync_intent_at`, `shopify_sync_attempts`). The request is sent once, only if that write returned the row.
+   - SYNCED only after re-reading `displayFinancialStatus = PAID` and `totalOutstandingSet = 0` and adding the tag. A definitive refusal (userErrors such as `GATEWAY_NOT_FOUND`, HTTP 429, a top-level error with no data whose codes are all THROTTLED / MAX_COST_EXCEEDED / ACCESS_DENIED, no token, send deadline passed) closes the intent → `SYNC_REQUIRED` (nothing was recorded; a later run may try again). Anything uncertain (timeout, network error, 5xx, lost answer, any other top-level error, failed verification read or tag) → `SYNC_UNKNOWN`. Recorded but not fully paid → `SYNC_REVIEW`.
+   - **No automatic resend after an uncertain attempt.** `SYNC_UNKNOWN` and `SYNC_REVIEW` are only ever read back from Shopify (process and reconciliation): PAID with nothing outstanding → tag → SYNCED. `SYNC_UNKNOWN` becomes `SYNC_REVIEW` when Shopify shows a conflict, or when 15 minutes after the request Shopify still shows no settled payment (`PAYMENT_NOT_FOUND`, `TRANSACTION_NOT_SETTLED`). The request is never put on the wire later than 30 seconds after its intent was written (send deadline, checked after the token fetch and before each send), so it cannot reach Shopify after the lease expired or after the owner was asked to act.
+   - A database trigger enforces this (no way from `SYNC_UNKNOWN`/`SYNC_REVIEW` back to a claimable state, `SYNCED` is final, an intent opens only under the current claim and closes only by SYNCED or by its own claim after a refusal, no claim takeover, the order id, status and Cardcom transaction are frozen once synchronization started, and an unresolved row cannot be deleted, not even by a cascade). At most one open intent per Shopify order (partial unique index; UNIQUE(shopify_order_id) from 008 already maps each order to one row).
+   - Attempt history: the row (attempts, intent id and time, last outcome code) and an `admin_audit` row per step (`charge.shopify_payment_sync`, ids, codes and the amount only).
+   - **Owner handling of `SYNC_UNKNOWN` and `SYNC_REVIEW`** (the admin shows separate notices and, per row, what was verified):
+     - `SYNC_UNKNOWN`: the outcome is not known and the payment may already be recorded. Do not mark the order paid, retry the payment record, refund, or change its payment state in any other way, in Shopify or Cardcom. "בדיקה מול קארדקום ושופיפיי" only reads the order.
+     - `SYNC_REVIEW` is an escalation, not a finding that the request failed: 15 minutes passing, a PENDING order or no visible transaction do not prove that an earlier payment-recording request cannot still complete. The case stays blocked. The service finalizes it only when Shopify itself shows the order paid in full, and never sends again.
+     - A manual change of the payment state (marking paid, refund, cancellation) is outside the service and requires independently established safety first, including confirmation that no earlier payment-recording request can still complete. Until that is established, nothing is changed and the case stays blocked for investigation. There is no override.
 
 Failure handling:
 - **Shopify order rejected** (userErrors, unavailable cart): `ORDER_FAILED`, member `PAYMENT_FAILED`, never charged.
@@ -393,15 +403,17 @@ Failure handling:
   - "process" and reconciliation retry only the cancellation: they read the order first and never send `orderCancel` again while an accepted request is running (up to 10 minutes).
   - Never for UNKNOWN or SUCCEEDED rows (database constraint).
 - **Cardcom answer lost:** `UNKNOWN`, never inferred as failed and never re-sent.
-- **Cardcom succeeded but the Shopify payment record failed:** member `CHARGED` (money moved), row keeps the Cardcom transaction id, Shopify order id and reference, `SYNC_REQUIRED`.
-- **Restart:** rows left `ORDER_CREATING` or `IN_FLIGHT` for 2+ minutes become `ORDER_UNKNOWN` or `UNKNOWN`.
+- **Cardcom succeeded but the Shopify payment record failed:** member `CHARGED` (money moved), row keeps the Cardcom transaction id, Shopify order id and reference, `SYNC_REQUIRED` (refused: nothing recorded) or `SYNC_UNKNOWN` / `SYNC_REVIEW` (may have been recorded: read-only from then on).
+- **Restart:** rows left `ORDER_CREATING` or `IN_FLIGHT` for 2+ minutes become `ORDER_UNKNOWN` or `UNKNOWN`. Payment-record claims older than 5 minutes become `SYNC_REQUIRED` (no intent: nothing was sent) or `SYNC_UNKNOWN` (intent written: never re-sent). Release notes: `ops/release-024-payment-sync-claims.md`.
 
 The group's `payment_state` is CHARGING while rows are open, PAID when every row is SUCCEEDED and SYNCED, and PAYMENT_REVIEW_REQUIRED otherwise. Admin actions:
 - **"המשך חיובים שטרם נשלחו":** continues only PENDING, ORDER_CREATED and unsynced SUCCEEDED rows.
 - **"בדיקה מול קארדקום ושופיפיי (ללא חיוב)":** never creates an order and never charges.
   - ORDER_UNKNOWN: finds the order by its `gd-charge-<ref>` tag. Found becomes ORDER_CREATED; not found 10+ minutes after the attempt becomes PENDING.
   - UNKNOWN: `GetTransactionByExternalUniqTran`. Only a confirmed success counts.
-  - SYNC_REQUIRED: retries only the Shopify payment record.
+  - SYNC_REQUIRED: retries only the Shopify payment record (claimed, at most one request).
+  - SYNC_UNKNOWN / SYNC_REVIEW: reads the order only; never sends a payment record.
+  - It first waits for this instance's running processor of the group; the database claims are what prevents duplicates across instances.
 
 The members table shows each member's stage (כרטיס שמור, הזמנה נוצרה בשופיפיי, בחיוב, שולם, החיוב נכשל – ההזמנה לא שולמה, חויב בקארדקום – נדרש עדכון בשופיפיי, …) with the Shopify order name. Retrying failed members and refunds are not implemented.
 
@@ -486,7 +498,7 @@ These were checked against the v11 OpenAPI (`https://secure.cardcom.solutions/sw
    - each order then shows Paid with the `cardcom-tx-` tag;
    - double-clicking approve creates no second order or transaction.
 6. Make a test card decline the charge and check that the order stays unpaid and the group shows PAYMENT_REVIEW_REQUIRED.
-7. Temporarily break the client secret after a charge to force SYNC_REQUIRED, restore it, and check that reconciliation marks the order Paid without a second transaction.
+7. Temporarily break the client secret after a charge to force SYNC_REQUIRED (no token: nothing sent), restore it, and check that reconciliation marks the order Paid with exactly one transaction.
 
 ## Phase 2 integration points - intentionally not implemented
 

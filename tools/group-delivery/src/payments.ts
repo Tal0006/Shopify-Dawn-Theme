@@ -6,7 +6,8 @@ import {ACTIVE_MEMBER_STATUS,GROUP_CAPACITY,acceptsPledges,type Groups,type Paym
 import type {CartValidator} from './shopify.js';
 import type {PaymentsConfig} from './payments-config.js';
 import {CardcomError,cardExpiry,type CardcomGateway,type LowProfileOutcome} from './cardcom.js';
-import {ShopifyOrderError,type OrderGateway,type OrderCreateOutcome,type CreatedOrder} from './shopify-orders.js';
+import {ShopifyOrderError,type OrderGateway,type OrderCreateOutcome,type CreatedOrder,type OrderState} from './shopify-orders.js';
+import {audit} from './audit.js';
 import {TokenVault} from './vault.js';
 
 // Card reservation and charging for Group Delivery (Cardcom).
@@ -28,8 +29,25 @@ const TOKEN=/^[a-f0-9]{64}$/;
 const PRODUCT_NAME='שריון מקום במשלוח קבוצתי - ללא חיוב בשלב זה';
 const unavailable=()=>new ApiError(503,'PAYMENT_UNAVAILABLE','שריון באשראי אינו זמין כרגע. נסו שוב מאוחר יותר.');
 const notFound=()=>new ApiError(404,'RESERVATION_NOT_FOUND','השריון לא נמצא.');
+// Payment record on the Shopify order (migration 024). Lease: longer than a whole attempt can take (token, read, record,
+// verify, tag at 15 s each, one 401 retry), so a live worker keeps its claim; an expired claim only ever moves the row
+// to SYNC_REQUIRED (nothing was sent) or SYNC_UNKNOWN (something may have been sent). Review: how long an uncertain
+// attempt may stay SYNC_UNKNOWN without Shopify showing anything before the owner is asked to check the order.
+// Send deadline: the request is never put on the wire later than this after the intent write started, so it cannot
+// reach Shopify after the lease expired or after the owner was asked to act (review window >> lease >> deadline).
+const SYNC_LEASE_MINUTES=5,SYNC_REVIEW_AFTER_MINUTES=15,SYNC_SEND_DEADLINE_MS=30000;
+const FAILED_TRANSACTION=new Set(['FAILURE','ERROR']);
+const paidInFull=(state:OrderState)=>state.financialStatus==='PAID'&&state.outstandingAgorot===0n&&!state.cancelledAt;
+const code=(value:string,max:number)=>value.toUpperCase().replace(/[^A-Z0-9_]/g,'_').slice(0,max)||'UNKNOWN';
+// Before the first payment record: only a plain unpaid order for exactly the charged amount may be paid.
+const unpaidConflict=(state:OrderState,amount:bigint)=>state.cancelledAt?'ORDER_CANCELLED'
+ :state.financialStatus!=='PENDING'?'ORDER_STATUS_'+code(state.financialStatus,26)
+ :state.transactionsTruncated||state.transactions.some(t=>!FAILED_TRANSACTION.has(t.status))?'TRANSACTION_EXISTS'
+ :state.outstandingAgorot!==amount?'OUTSTANDING_MISMATCH':null;
+const errorKind=(error:unknown)=>error instanceof ShopifyOrderError?error.kind:'ERROR';
+const cardcomTag=(row:any)=>'cardcom-tx-'+row.cardcom_transaction_id;
 export type ChargeSummary={state:string|null;members:number;succeeded:number;failed:number;unknown:number;pending:number;paidAgorot:number;failedAgorot:number;unknownAgorot:number;pendingAgorot:number;
- ordersCreated:number;orderFailed:number;orderUnknown:number;syncRequired:number;cancelRequired:number;ordersCanceled:number};
+ ordersCreated:number;orderFailed:number;orderUnknown:number;syncRequired:number;syncUnknown:number;syncReview:number;cancelRequired:number;ordersCanceled:number};
 // The webhook payload is only a pointer: the LowProfileId (any casing, body or query). Nothing else is read from it.
 export function webhookLowProfileId(...sources:unknown[]):string|null{
  for(const source of sources){
@@ -268,6 +286,12 @@ export class Payments implements PaymentHooks {
  private async recoverStale(groupId:string){
   await this.db.query("UPDATE group_payment_charges SET status='ORDER_UNKNOWN',failure_code='INTERRUPTED',updated_at=NOW() WHERE group_id=$1 AND status='ORDER_CREATING' AND started_at<NOW()-INTERVAL '2 minutes'",[groupId]);
   await this.db.query("UPDATE group_payment_charges SET status='UNKNOWN',failure_code='INTERRUPTED',updated_at=NOW() WHERE group_id=$1 AND status='IN_FLIGHT' AND started_at<NOW()-INTERVAL '2 minutes'",[groupId]);
+  // Expired payment-record claims (a crash, a stalled worker): never re-sent. With an open intent the request may have
+  // reached Shopify -> SYNC_UNKNOWN (read-only from now on); without one nothing was sent -> SYNC_REQUIRED.
+  const expired=(await this.db.query(`UPDATE group_payment_charges SET shopify_payment_state=CASE WHEN shopify_sync_intent_open THEN 'SYNC_UNKNOWN' ELSE 'SYNC_REQUIRED' END,
+   shopify_sync_outcome=CASE WHEN shopify_sync_intent_open THEN 'LEASE_EXPIRED:AFTER_INTENT' ELSE 'LEASE_EXPIRED' END,shopify_sync_claim_id=NULL,shopify_sync_claimed_at=NULL,updated_at=NOW()
+   WHERE group_id=$1 AND shopify_payment_state='SYNCING' AND shopify_sync_claimed_at<NOW()-INTERVAL '${SYNC_LEASE_MINUTES} minutes' RETURNING id,member_id,amount_agorot,shopify_payment_state`,[groupId])).rows;
+  for(const row of expired)if(row.shopify_payment_state==='SYNC_UNKNOWN')await this.syncAudit({...row,shopify_payment_state:'SYNCING'},'FAILED','LEASE_EXPIRED','SYNC_UNKNOWN');
  }
  // One processor per group per instance; across instances the per-row stage claims keep every order and charge single.
  private runCharges(groupId:string){
@@ -426,22 +450,121 @@ export class Payments implements PaymentHooks {
  private async chargeUnknown(charge:any,code:string){
   await this.db.query("UPDATE group_payment_charges SET status='UNKNOWN',failure_code=$2,updated_at=NOW() WHERE id=$1 AND status='IN_FLIGHT'",[charge.id,code.replace(/[^A-Z0-9_]/g,'_').slice(0,40)]);
  }
- // Stage 3: record the Cardcom payment on the Shopify order. Never charges. Safe to repeat: an order that already shows
- // PAID is not paid again, and adding the same tag twice changes nothing.
+ // Stage 3: record the Cardcom payment on the Shopify order. Never charges. orderCreateManualPayment has no documented
+ // idempotency, so a payment record is sent at most once per durable intent (migration 024):
+ //  1. claim the row in the database (NOT_STARTED/SYNC_REQUIRED -> SYNCING, a fresh claim id; atomic, one winner);
+ //  2. read the order first: already PAID with nothing outstanding -> tag -> SYNCED (nothing sent); anything that is not
+ //     a plain unpaid order for exactly this amount (canceled, partly paid, other transactions) -> SYNC_REVIEW;
+ //  3. write the send intent under the claim (committed before the request; the request is sent only if this write
+ //     returned the row, i.e. the claim was still ours);
+ //  4. send once. Shopify verified PAID -> tag -> SYNCED. Shopify definitively refused (userErrors, HTTP 429, a top-level
+ //     error, no token) -> SYNC_REQUIRED (nothing was recorded; a later run may try again). Anything else -> SYNC_UNKNOWN.
+ // Every write is fenced by the claim id, so a worker whose claim expired changes nothing. SYNC_UNKNOWN and SYNC_REVIEW
+ // are only ever resolved by reading Shopify (resolveSync): no second payment record is ever sent automatically.
  private async syncPayment(row:any){
-  try{
-   const paid=(state:{financialStatus:string;outstandingAgorot:bigint})=>state.financialStatus==='PAID'&&state.outstandingAgorot===0n;
-   if(!paid(await this.orders!.orderState(row.shopify_order_id))){
-    await this.orders!.recordExternalPayment(row.shopify_order_id,new Date(row.completed_at??Date.now()));
-    // Verified, not assumed: PAID with nothing outstanding, otherwise the row stays SYNC_REQUIRED.
-    if(!paid(await this.orders!.orderState(row.shopify_order_id)))throw new ShopifyOrderError('INVALID_RESPONSE','order');
-   }
-   await this.orders!.addTags(row.shopify_order_id,['cardcom-tx-'+row.cardcom_transaction_id]);
-   await this.db.query("UPDATE group_payment_charges SET shopify_payment_state='SYNCED',shopify_synced_at=NOW(),updated_at=NOW() WHERE id=$1 AND status='SUCCEEDED'",[row.id]);
-  }catch(error){
-   this.log('Group delivery Shopify payment record failed ('+(error instanceof ShopifyOrderError?error.kind:'ERROR')+'); Shopify sync required.');
-   await this.db.query("UPDATE group_payment_charges SET shopify_payment_state='SYNC_REQUIRED',updated_at=NOW() WHERE id=$1 AND status='SUCCEEDED' AND shopify_payment_state<>'SYNCED'",[row.id]);
+  // A database error mid-way leaves at worst a SYNCING row: the lease sweeper moves it to SYNC_REQUIRED (no intent) or
+  // SYNC_UNKNOWN (intent written). The other rows of the run continue.
+  try{await this.syncPaymentOnce(row);}
+  catch{this.log('Group delivery Shopify payment sync interrupted (database); left for the lease sweeper and reconciliation.');}
+ }
+ private async syncPaymentOnce(row:any){
+  if(row.shopify_payment_state==='SYNC_UNKNOWN'||row.shopify_payment_state==='SYNC_REVIEW')return this.resolveSync(row);
+  if(row.shopify_payment_state!=='NOT_STARTED'&&row.shopify_payment_state!=='SYNC_REQUIRED')return;// SYNCING: owned by another worker
+  const claim=randomUUID();
+  const claimed=(await this.db.query(`UPDATE group_payment_charges SET shopify_payment_state='SYNCING',shopify_sync_claim_id=$2,shopify_sync_claimed_at=NOW(),updated_at=NOW()
+   WHERE id=$1 AND status='SUCCEEDED' AND shopify_order_id IS NOT NULL AND shopify_payment_state IN ('NOT_STARTED','SYNC_REQUIRED') AND NOT shopify_sync_intent_open RETURNING *`,[row.id,claim])).rows[0];
+  if(!claimed)return;
+  // Fenced write: applies only while this worker still holds the claim.
+  const fenced=async(set:string,values:unknown[]=[])=>(await this.db.query(`UPDATE group_payment_charges SET ${set},updated_at=NOW() WHERE id=$1 AND shopify_payment_state='SYNCING' AND shopify_sync_claim_id=$2 RETURNING id`,[row.id,claim,...values])).rows.length===1;
+  const release=(outcome:string)=>fenced("shopify_payment_state='SYNC_REQUIRED',shopify_sync_claim_id=NULL,shopify_sync_claimed_at=NULL,shopify_sync_outcome=$3",[outcome]);
+  const finish=async(outcome:string)=>{
+   if(!await fenced("shopify_payment_state='SYNCED',shopify_synced_at=NOW(),shopify_sync_claim_id=NULL,shopify_sync_claimed_at=NULL,shopify_sync_intent_open=false,shopify_sync_outcome=$3",[outcome]))
+    return this.log('Group delivery Shopify payment record: claim lost before it was finalized; left for reconciliation.');
+   await this.syncAudit(claimed,'OK',outcome,'SYNCED');
+  };
+  const review=async(code:string)=>{
+   if(await fenced("shopify_payment_state='SYNC_REVIEW',shopify_sync_review_code=$3,shopify_sync_claim_id=NULL,shopify_sync_claimed_at=NULL,shopify_sync_outcome=$4",[code,'REVIEW:'+code]))
+    await this.syncAudit(claimed,'FAILED',code,'SYNC_REVIEW');
+  };
+  let before;
+  try{before=await this.orders!.orderState(claimed.shopify_order_id);}
+  catch(error){
+   this.log('Group delivery Shopify order read failed ('+errorKind(error)+'); Shopify sync required.');
+   await release('READ_FAILED:'+errorKind(error));return;
   }
+  try{
+   if(paidInFull(before)){await this.orders!.addTags(claimed.shopify_order_id,[cardcomTag(claimed)]);await finish('ALREADY_PAID');return;}
+  }catch(error){this.log('Group delivery Shopify tag failed ('+errorKind(error)+'); Shopify sync required.');await release('TAG_FAILED:'+errorKind(error));return;}
+  const conflict=unpaidConflict(before,BigInt(claimed.amount_agorot));
+  if(conflict){this.log('Group delivery Shopify order needs review before its payment is recorded ('+conflict+').');await review(conflict);return;}
+  // Write-ahead intent. From here on a request may reach Shopify, so the row can no longer go back to a claimable state
+  // except on a definitive refusal.
+  const notAfter=Date.now()+SYNC_SEND_DEADLINE_MS;// measured before the write: intent_at is not earlier than this start
+  if(!await fenced('shopify_sync_intent_open=true,shopify_sync_intent_id=$2,shopify_sync_intent_at=NOW(),shopify_sync_attempts=shopify_sync_attempts+1,shopify_sync_outcome=$3',['INTENT']))
+   return this.log('Group delivery Shopify payment record: claim lost before sending; nothing sent.');
+  void this.syncAudit(claimed,'OK','INTENT','SYNCING');// best effort, never delays the request
+  try{await this.orders!.recordExternalPayment(claimed.shopify_order_id,new Date(claimed.completed_at??Date.now()),notAfter);}
+  catch(error){
+   if(error instanceof ShopifyOrderError&&!error.ambiguous){
+    // Shopify did not act (userErrors, 429, a pre-execution top-level error, no token) or the request was never sent
+    // (send deadline passed): nothing recorded, the intent closes (only while this worker still holds the claim).
+    this.log('Group delivery Shopify payment record refused ('+error.kind+'); Shopify sync required.');
+    if(await fenced("shopify_payment_state='SYNC_REQUIRED',shopify_sync_claim_id=NULL,shopify_sync_claimed_at=NULL,shopify_sync_intent_open=false,shopify_sync_outcome=$3",['REFUSED:'+error.kind]))
+     await this.syncAudit(claimed,'FAILED','REFUSED:'+error.kind,'SYNC_REQUIRED');
+    return;
+   }
+   return this.uncertain(claimed,claim,'AMBIGUOUS:'+errorKind(error));
+  }
+  // Verified, not assumed.
+  let after;
+  try{after=await this.orders!.orderState(claimed.shopify_order_id);}
+  catch(error){return this.uncertain(claimed,claim,'VERIFY_FAILED:'+errorKind(error));}
+  if(!paidInFull(after)){
+   // Shopify accepted the record but the order is not fully paid: never send again; the owner checks the order.
+   this.log('Group delivery Shopify order not fully paid after the payment record; review required.');
+   await review(after.cancelledAt?'ORDER_CANCELLED':'NOT_PAID_AFTER_RECORD');return;
+  }
+  try{await this.orders!.addTags(claimed.shopify_order_id,[cardcomTag(claimed)]);}
+  catch(error){return this.uncertain(claimed,claim,'TAG_FAILED:'+errorKind(error));}
+  await finish('RECORDED');
+ }
+ // The request may have reached Shopify: keep the intent open, never resend; resolveSync reads Shopify later.
+ private async uncertain(row:any,claim:string,outcome:string){
+  this.log('Group delivery Shopify payment record outcome uncertain ('+outcome+'); read-only reconciliation required.');
+  const moved=(await this.db.query(`UPDATE group_payment_charges SET shopify_payment_state='SYNC_UNKNOWN',shopify_sync_claim_id=NULL,shopify_sync_claimed_at=NULL,shopify_sync_outcome=$3,updated_at=NOW()
+   WHERE id=$1 AND shopify_payment_state='SYNCING' AND shopify_sync_claim_id=$2 AND shopify_sync_intent_open RETURNING id`,[row.id,claim,outcome])).rows.length;
+  if(moved)await this.syncAudit(row,'FAILED',outcome,'SYNC_UNKNOWN');
+ }
+ // Read-only resolution of SYNC_UNKNOWN / SYNC_REVIEW. Never sends a payment record. Shopify shows the order PAID with
+ // nothing outstanding -> tag -> SYNCED. SYNC_UNKNOWN that still shows no payment becomes SYNC_REVIEW once Shopify shows
+ // a conflict or SYNC_REVIEW_AFTER has passed since the request: the owner checks the order's timeline in Shopify and,
+ // only if no payment was recorded, marks it paid there by hand; the next reconciliation then finalizes it here.
+ private async resolveSync(row:any){
+  const fence=[row.id,row.shopify_payment_state,row.shopify_sync_intent_id];
+  const where="WHERE id=$1 AND shopify_payment_state=$2 AND shopify_sync_intent_id IS NOT DISTINCT FROM $3";
+  let state;
+  try{state=await this.orders!.orderState(row.shopify_order_id);}
+  catch(error){this.log('Group delivery Shopify order read failed ('+errorKind(error)+'); still unresolved.');return;}
+  if(paidInFull(state)){
+   try{await this.orders!.addTags(row.shopify_order_id,[cardcomTag(row)]);}
+   catch(error){this.log('Group delivery Shopify tag failed ('+errorKind(error)+'); still unresolved.');return;}
+   const done=(await this.db.query(`UPDATE group_payment_charges SET shopify_payment_state='SYNCED',shopify_synced_at=NOW(),shopify_sync_intent_open=false,shopify_sync_review_code=NULL,shopify_sync_outcome='VERIFIED_PAID',updated_at=NOW() ${where} RETURNING id`,fence)).rows.length;
+   if(done)await this.syncAudit(row,'OK','VERIFIED_PAID','SYNCED');
+   return;
+  }
+  if(row.shopify_payment_state!=='SYNC_UNKNOWN')return;
+  // A transaction still being processed may settle: it waits for the review window like an empty order does.
+  const pending=state.transactions.some(t=>!FAILED_TRANSACTION.has(t.status));
+  const conflict=state.cancelledAt?'ORDER_CANCELLED':state.financialStatus!=='PENDING'?'ORDER_STATUS_'+code(state.financialStatus,26):null;
+  const old=(await this.db.query(`SELECT shopify_sync_intent_at<NOW()-INTERVAL '${SYNC_REVIEW_AFTER_MINUTES} minutes' AS old FROM group_payment_charges WHERE id=$1`,[row.id])).rows[0]?.old===true;
+  if(!conflict&&!old)return;// within the window and nothing settled yet: stays SYNC_UNKNOWN
+  const reason=conflict??(pending?'TRANSACTION_NOT_SETTLED':'PAYMENT_NOT_FOUND');
+  const moved=(await this.db.query(`UPDATE group_payment_charges SET shopify_payment_state='SYNC_REVIEW',shopify_sync_review_code=$4,shopify_sync_outcome=$5,updated_at=NOW() ${where} RETURNING id`,[...fence,reason,'REVIEW:'+reason])).rows.length;
+  if(moved)await this.syncAudit(row,'FAILED',reason,'SYNC_REVIEW');
+ }
+ // Attempt history beyond the row itself (best effort, like every audit row): fixed codes, ids and the amount only.
+ private syncAudit(row:any,result:'OK'|'FAILED',detail:string,next:string){
+  return audit(this.db,{action:'charge.shopify_payment_sync',actor:'system',target:row.id,result,detail,subject:row.member_id,previousStatus:row.shopify_payment_state,newStatus:next,amountAgorot:Number(row.amount_agorot)});
  }
  private async refreshState(groupId:string){
   const row=(await this.db.query(`SELECT COUNT(*)::int AS n,COUNT(*) FILTER (WHERE status IN ('PENDING','ORDER_CREATING','ORDER_CREATED','IN_FLIGHT'))::int AS open,
@@ -466,9 +589,12 @@ export class Payments implements PaymentHooks {
   *  - ORDER_UNKNOWN: find the order by our reference tag; found -> ORDER_CREATED (a later "process" charges it);
   *    not found 10+ minutes after the attempt -> PENDING (a later "process" may create it);
   *  - UNKNOWN: ask Cardcom by ExternalUniqTranId; only a confirmed success changes the row (SUCCEEDED);
-  *  - SUCCEEDED without a Shopify payment record: retry only the Shopify synchronization. */
+  *  - SUCCEEDED without a Shopify payment record: claimable rows are synchronized (one payment record at most per
+  *    intent); SYNC_UNKNOWN / SYNC_REVIEW rows are only read back from Shopify, never sent again. */
  async reconcile(groupPublicId:string){
   const group=await this.approvedCardGroup(groupPublicId);
+  // Defense in depth: wait for this instance's processor of the group (the database claims are the actual guard).
+  await this.running.get(group.id)?.catch(()=>undefined);
   await this.recoverStale(group.id);
   let resolved=0,ordersFound=0;
   for(const row of (await this.db.query("SELECT * FROM group_payment_charges WHERE group_id=$1 AND status='ORDER_UNKNOWN' ORDER BY created_at,id",[group.id])).rows){
@@ -504,7 +630,9 @@ export class Payments implements PaymentHooks {
   const state=(await this.db.query('SELECT payment_state FROM delivery_groups WHERE id=$1',[groupId])).rows[0]?.payment_state??null;
   return {state,members:n(()=>true),succeeded:n(is('SUCCEEDED')),failed:n(is('FAILED')),unknown:n(is('UNKNOWN')),pending:n(is('PENDING','ORDER_CREATING','ORDER_CREATED','IN_FLIGHT')),
    paidAgorot:sum(is('SUCCEEDED')),failedAgorot:sum(is('FAILED')),unknownAgorot:sum(is('UNKNOWN')),pendingAgorot:sum(is('PENDING','ORDER_CREATING','ORDER_CREATED','IN_FLIGHT')),
-   ordersCreated:n((r:any)=>r.ordered),orderFailed:n(is('ORDER_FAILED')),orderUnknown:n(is('ORDER_UNKNOWN')),syncRequired:n((r:any)=>r.status==='SUCCEEDED'&&r.sync!=='SYNCED'),
+   ordersCreated:n((r:any)=>r.ordered),orderFailed:n(is('ORDER_FAILED')),orderUnknown:n(is('ORDER_UNKNOWN')),// syncRequired: may still be recorded (claimable or claimed); syncUnknown / syncReview: read-only, never sent again.
+   syncRequired:n((r:any)=>r.status==='SUCCEEDED'&&['NOT_STARTED','SYNC_REQUIRED','SYNCING'].includes(r.sync)),
+   syncUnknown:n((r:any)=>r.status==='SUCCEEDED'&&r.sync==='SYNC_UNKNOWN'),syncReview:n((r:any)=>r.status==='SUCCEEDED'&&r.sync==='SYNC_REVIEW'),
    cancelRequired:n((r:any)=>r.cancel==='ORDER_CANCEL_REQUIRED'||r.cancel==='ORDER_CANCEL_REQUESTED'),ordersCanceled:n((r:any)=>r.cancel==='ORDER_CANCELED')};
  }
 }

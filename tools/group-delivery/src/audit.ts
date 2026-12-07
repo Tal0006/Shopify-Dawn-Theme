@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import type {Queryable} from './db.js';
-export type AuditAction='login'|'logout'|'group.approve'|'area.create'|'area.update'|'group.export'|'member.withdraw'|'group.operational_status_change'|'group.complete'|'group.charges_process'|'group.charges_reconcile'|'finance.transaction_create'|'finance.transaction_update'|'finance.transaction_delete'|'finance.recurring_create'|'finance.recurring_update'|'finance.recurring_deactivate'|'finance.recurring_delete'|
+export type AuditAction='login'|'logout'|'group.approve'|'area.create'|'area.update'|'group.export'|'member.withdraw'|'group.operational_status_change'|'group.complete'|'group.charges_process'|'group.charges_reconcile'|'charge.shopify_payment_sync'|'finance.transaction_create'|'finance.transaction_update'|'finance.transaction_delete'|'finance.recurring_create'|'finance.recurring_update'|'finance.recurring_deactivate'|'finance.recurring_delete'|
  // Cancellation requests: the request id (target) and statuses only; never the ID number, contact details, reason or note.
  // Renewal of expired groups (src/renewals.ts): the customer's reconfirmation and the reopen.
  'member.reconfirm'|'group.reopen'|'member.expire_unconfirmed'|

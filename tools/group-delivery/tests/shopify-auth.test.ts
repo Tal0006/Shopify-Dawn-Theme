@@ -20,7 +20,7 @@ function stub(options:{expiresIn?:number;scope?:string;tokenStatus?:number;alway
   }
   const token=init.headers['X-Shopify-Access-Token'];log.push({kind:'graphql',token});
   if(options.always401||!valid.has(token))return new Response(JSON.stringify({errors:'[API] Invalid API key or access token'}),{status:401});
-  return new Response(JSON.stringify({data:{order:{id:'gid://shopify/Order/1',displayFinancialStatus:'PENDING',cancelledAt:null,totalOutstandingSet:{shopMoney:{amount:'10.00',currencyCode:'ILS'}}}}}),{status:200});
+  return new Response(JSON.stringify({data:{order:{id:'gid://shopify/Order/1',displayFinancialStatus:'PENDING',cancelledAt:null,totalOutstandingSet:{shopMoney:{amount:'10.00',currencyCode:'ILS'}},transactions:[]}}}),{status:200});
  }) as any;
  return {http,log,valid,tokens:()=>log.filter(e=>e.kind==='token').length,calls:()=>log.filter(e=>e.kind==='graphql').length};
 }

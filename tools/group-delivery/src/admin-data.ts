@@ -106,7 +106,7 @@ const memberRow=(row:any)=>({
  paymentStatus:row.payment_status??null,approvedAmountAgorot:row.approved_amount_agorot===null||row.approved_amount_agorot===undefined?null:Number(row.approved_amount_agorot),
  pendingAmountAgorot:row.pending_amount_agorot===null||row.pending_amount_agorot===undefined?null:Number(row.pending_amount_agorot),consentAt:row.consent_at?new Date(row.consent_at).toISOString():null,
  // Charge after approval (card groups): stage, Shopify order name and payment-record state. Never a token, Cardcom id or order GID.
- charge:row.charge&&typeof row.charge==='object'?{status:String(row.charge.status),shopifyOrderName:row.charge.orderName??null,shopifyPaymentState:String(row.charge.sync),failureCode:row.charge.failureCode??null,shopifyCancelState:row.charge.cancel??null}:null
+ charge:row.charge&&typeof row.charge==='object'?{status:String(row.charge.status),shopifyOrderName:row.charge.orderName??null,shopifyPaymentState:String(row.charge.sync),shopifySyncReview:typeof row.charge.review==='string'?row.charge.review:null,shopifySyncAttempts:Number(row.charge.attempts)||0,shopifySyncIntentOpen:row.charge.intentOpen===true,failureCode:row.charge.failureCode??null,shopifyCancelState:row.charge.cancel??null}:null
 });
 // A dialable international number for tel:/WhatsApp links, or null (stored phones are normalized by domain.contact()).
 export const dialable=(phone:string)=>/^\+[1-9]\d{7,14}$/.test(phone)?phone:null;
@@ -191,7 +191,7 @@ export class AdminData{
   const values:any[]=[group._id];let clause='WHERE group_id=$1';
   if(status){values.push(status);clause+=' AND status=$2';}
   const total=(await this.db.query('SELECT COUNT(*)::int AS n FROM group_members '+clause,values)).rows[0].n;
-  const rows=(await this.db.query(`SELECT id,email,phone,status,pledged_total_agorot,jsonb_array_length(cart_snapshot)::int AS cart_lines,created_at,updated_at,withdrawn_at,withdrawn_by,order_state,locked_reason,payment_status,approved_amount_agorot,pending_amount_agorot,consent_at,(SELECT json_build_object('status',c.status,'orderName',c.shopify_order_name,'sync',c.shopify_payment_state,'failureCode',c.failure_code,'cancel',c.shopify_cancel_state) FROM group_payment_charges c WHERE c.member_id=group_members.id LIMIT 1) AS charge
+  const rows=(await this.db.query(`SELECT id,email,phone,status,pledged_total_agorot,jsonb_array_length(cart_snapshot)::int AS cart_lines,created_at,updated_at,withdrawn_at,withdrawn_by,order_state,locked_reason,payment_status,approved_amount_agorot,pending_amount_agorot,consent_at,(SELECT json_build_object('status',c.status,'orderName',c.shopify_order_name,'sync',c.shopify_payment_state,'review',c.shopify_sync_review_code,'attempts',c.shopify_sync_attempts,'intentOpen',c.shopify_sync_intent_open,'failureCode',c.failure_code,'cancel',c.shopify_cancel_state) FROM group_payment_charges c WHERE c.member_id=group_members.id LIMIT 1) AS charge
    FROM group_members ${clause} ORDER BY created_at ASC,id ASC LIMIT ${page.pageSize} OFFSET ${(page.page-1)*page.pageSize}`,values)).rows;
   const {_id,...publicGroup}=group;
   return {group:publicGroup,members:rows.map(memberRow),pagination:meta(page,total),memberStatus:status};
@@ -201,7 +201,7 @@ export class AdminData{
  async member(id:string,memberId:string,resolve=true){
   const group=await this.group(id);
   if(typeof memberId!=='string'||!UUID.test(memberId))throw new ApiError(404,'NOT_FOUND','הלקוח לא נמצא.');
-  const row=(await this.db.query(`SELECT id,email,phone,status,pledged_total_agorot,cart_snapshot,jsonb_array_length(cart_snapshot)::int AS cart_lines,created_at,updated_at,withdrawn_at,withdrawn_by,order_state,locked_reason,payment_status,approved_amount_agorot,pending_amount_agorot,consent_at,(SELECT json_build_object('status',c.status,'orderName',c.shopify_order_name,'sync',c.shopify_payment_state,'failureCode',c.failure_code,'cancel',c.shopify_cancel_state) FROM group_payment_charges c WHERE c.member_id=group_members.id LIMIT 1) AS charge
+  const row=(await this.db.query(`SELECT id,email,phone,status,pledged_total_agorot,cart_snapshot,jsonb_array_length(cart_snapshot)::int AS cart_lines,created_at,updated_at,withdrawn_at,withdrawn_by,order_state,locked_reason,payment_status,approved_amount_agorot,pending_amount_agorot,consent_at,(SELECT json_build_object('status',c.status,'orderName',c.shopify_order_name,'sync',c.shopify_payment_state,'review',c.shopify_sync_review_code,'attempts',c.shopify_sync_attempts,'intentOpen',c.shopify_sync_intent_open,'failureCode',c.failure_code,'cancel',c.shopify_cancel_state) FROM group_payment_charges c WHERE c.member_id=group_members.id LIMIT 1) AS charge
    FROM group_members WHERE id=$1 AND group_id=$2`,[memberId,group._id])).rows[0];
   if(!row)throw new ApiError(404,'NOT_FOUND','הלקוח לא נמצא.');
   const snapshot:SnapshotLine[]=Array.isArray(row.cart_snapshot)?row.cart_snapshot:[];
@@ -245,7 +245,7 @@ export class AdminData{
  // All members of a group for the CSV exports (no pagination: at most GROUP_CAPACITY active members plus their withdrawn history).
  async exportRows(id:string){
   const group=await this.group(id);
-  const rows=(await this.db.query(`SELECT id,email,phone,status,pledged_total_agorot,cart_snapshot,jsonb_array_length(cart_snapshot)::int AS cart_lines,created_at,updated_at,withdrawn_at,withdrawn_by,order_state,locked_reason,payment_status,approved_amount_agorot,pending_amount_agorot,consent_at,(SELECT json_build_object('status',c.status,'orderName',c.shopify_order_name,'sync',c.shopify_payment_state,'failureCode',c.failure_code,'cancel',c.shopify_cancel_state) FROM group_payment_charges c WHERE c.member_id=group_members.id LIMIT 1) AS charge FROM group_members WHERE group_id=$1 ORDER BY created_at ASC,id ASC`,[group._id])).rows;
+  const rows=(await this.db.query(`SELECT id,email,phone,status,pledged_total_agorot,cart_snapshot,jsonb_array_length(cart_snapshot)::int AS cart_lines,created_at,updated_at,withdrawn_at,withdrawn_by,order_state,locked_reason,payment_status,approved_amount_agorot,pending_amount_agorot,consent_at,(SELECT json_build_object('status',c.status,'orderName',c.shopify_order_name,'sync',c.shopify_payment_state,'review',c.shopify_sync_review_code,'attempts',c.shopify_sync_attempts,'intentOpen',c.shopify_sync_intent_open,'failureCode',c.failure_code,'cancel',c.shopify_cancel_state) FROM group_payment_charges c WHERE c.member_id=group_members.id LIMIT 1) AS charge FROM group_members WHERE group_id=$1 ORDER BY created_at ASC,id ASC`,[group._id])).rows;
   const {_id,...publicGroup}=group;
   return {group:publicGroup,members:rows.map((row:any)=>({...memberRow(row),snapshot:Array.isArray(row.cart_snapshot)?row.cart_snapshot as SnapshotLine[]:[]}))};
  }

@@ -108,6 +108,11 @@ test('Shopify orders before Cardcom charges (Shopify Admin and Cardcom mocked)',
     assert.equal(order.financial,'PAID');assert.ok(order.tags.includes('cardcom-tx-'+c.cardcom_transaction_id));
     assert.ok(order.tags.includes('group-delivery')&&order.tags.includes('group:'+id));
     assert.equal(order.total,'250.00','the approved pledge exactly');
+    // Traceable without a payment method name: the Cardcom transaction id and our charge reference are order tags.
+    assert.ok(order.tags.includes('gd-charge-'+c.external_uniq_tran_id));
+    const pays=f.shopifyAdmin.state.requests.filter(r=>r.operation==='GroupDeliveryOrderPaid'&&r.variables.id===c.shopify_order_id);
+    assert.equal(pays.length,1,'recorded once');
+    assert.deepEqual(Object.keys(pays[0].variables).sort(),['id','processedAt'],'no payment method name (production has none for Cardcom)');
     assert.equal(order.input.order.email,undefined,'no customer email in Shopify');
    }
    for(const r of cardcomCharges())assert.ok(r.body.ExternalUniqTranId.length<=25,'11');
@@ -177,30 +182,81 @@ test('Shopify orders before Cardcom charges (Shopify Admin and Cardcom mocked)',
    // No automatic resend.
    const sent=cardcomCharges().length;await f.payments.processCharges(id);await f.payments.idle();assert.equal(cardcomCharges().length,sent);
   });
-  await t.test('7-8. mark-as-paid failure: no second charge; reconciliation only fixes Shopify',async()=>{
+  // Changed with migration 024: a payment record whose outcome is uncertain is never sent again automatically (before
+  // 024, a later Process/Reconcile re-sent it). The row stays SYNC_UNKNOWN; reconciliation only reads Shopify.
+  await t.test('7-8. mark-as-paid failure: no second charge, no second payment record; reconciliation only reads Shopify',async()=>{
    f.shopifyAdmin.state.payMode='network';
-   const {a,id,session}=await approved();
+   const {a,b,id,session}=await approved();
    const c=await refOf(a.reservationId);
-   assert.equal(c.status,'SUCCEEDED');assert.equal(c.shopify_payment_state,'SYNC_REQUIRED');assert.ok(c.cardcom_transaction_id);assert.ok(c.shopify_order_id);
+   assert.equal(c.status,'SUCCEEDED');assert.equal(c.shopify_payment_state,'SYNC_UNKNOWN');assert.ok(c.cardcom_transaction_id);assert.ok(c.shopify_order_id);
+   assert.equal(c.shopify_sync_intent_open,true);assert.equal(c.shopify_sync_attempts,1);assert.equal(c.shopify_sync_outcome,'AMBIGUOUS:NETWORK');
    assert.equal((await f.db.query('SELECT payment_status FROM group_members WHERE id=$1',[c.member_id])).rows[0].payment_status,'CHARGED');
    let summary=(await f.send('/admin/api/groups/'+id,undefined,{Cookie:session.cookie})).data.group.charges;
-   assert.equal(summary.syncRequired,2);assert.equal(summary.state,'PAYMENT_REVIEW_REQUIRED');
+   assert.equal(summary.syncRequired,0,'nothing left to send');assert.equal(summary.syncUnknown,2);assert.equal(summary.syncReview,0);assert.equal(summary.state,'PAYMENT_REVIEW_REQUIRED');
    const html=await(await fetch(f.cfg.origin+'/admin/groups/'+id,{headers:{Cookie:session.cookie}})).text();
-   assert.match(html,/חויב בקארדקום – נדרש עדכון בשופיפיי/);
-   // 7: processing again does not charge again.
-   await f.payments.processCharges(id);await f.payments.idle();assert.equal(cardcomCharges().length,2);
-   // 8: the payment record went through but its answer was lost: reconciliation sees PAID and does not pay twice.
-   f.shopifyAdmin.state.payMode='lost';
+   assert.match(html,/עדכון התשלום בשופיפיי לא ודאי/);assert.match(html,/אין לסמן את ההזמנות האלה כשולמות/);assert.doesNotMatch(html,/סמנו|לסמן אותה כשולמה ידנית|רק אם אין בה/);
+   const pays=()=>f.shopifyAdmin.state.requests.filter(r=>r.operation==='GroupDeliveryOrderPaid').length;
+   assert.equal(pays(),2,'one payment record request per order');
+   // 7: processing and reconciling again, with Shopify working again: no charge and no payment record is sent.
+   f.shopifyAdmin.state.payMode='ok';
    await f.payments.processCharges(id);await f.payments.idle();
-   assert.equal(orderOf(c.shopify_order_id).financial,'PAID');assert.equal((await refOf(a.reservationId)).shopify_payment_state,'SYNC_REQUIRED');
+   let rec=await f.adminPost(session,'/admin/api/groups/'+id+'/charges/reconcile');
+   assert.equal(rec.status,200);assert.equal(rec.data.synced,0);
+   assert.equal(pays(),2,'never re-sent after an uncertain attempt');assert.equal(cardcomCharges().length,2);
+   assert.equal((await refOf(a.reservationId)).shopify_payment_state,'SYNC_UNKNOWN','still uncertain within the review window');
+   // 8: Shopify comes to show the order paid in full (here: simulated in the fake store); reconciliation finalizes it
+   // by reading, without sending anything.
+   const o=orderOf(c.shopify_order_id);o.financial='PAID';o.outstanding='0.00';o.transactions.push({kind:'SALE',status:'SUCCESS'});
+   rec=await f.adminPost(session,'/admin/api/groups/'+id+'/charges/reconcile');
+   assert.equal(rec.data.synced,1);assert.equal(pays(),2);assert.equal(cardcomCharges().length,2,'reconciliation never charges');
+   const done=await refOf(a.reservationId);
+   assert.equal(done.shopify_payment_state,'SYNCED');assert.equal(done.shopify_sync_intent_open,false);assert.equal(done.shopify_sync_outcome,'VERIFIED_PAID');
+   assert.ok(o.tags.includes('cardcom-tx-'+c.cardcom_transaction_id));
+   // The other order shows nothing in Shopify: after the review window it asks for owner review, still never re-sent.
+   // Time passes (an open intent is immutable, so the trigger is paused for this simulated clock change only).
+   await f.db.query('ALTER TABLE group_payment_charges DISABLE TRIGGER group_payment_charges_sync_transition');
+   await f.db.query("UPDATE group_payment_charges SET shopify_sync_intent_at=NOW()-INTERVAL '16 minutes' WHERE id=$1",[(await refOf(b.reservationId)).id]);
+   await f.db.query('ALTER TABLE group_payment_charges ENABLE TRIGGER group_payment_charges_sync_transition');
+   rec=await f.adminPost(session,'/admin/api/groups/'+id+'/charges/reconcile');
+   const other=await refOf(b.reservationId);
+   assert.equal(other.shopify_payment_state,'SYNC_REVIEW');assert.equal(other.shopify_sync_review_code,'PAYMENT_NOT_FOUND');assert.equal(pays(),2);
+   summary=rec.data.summary;assert.equal(summary.syncReview,1);assert.equal(summary.state,'PAYMENT_REVIEW_REQUIRED');
+  });
+  await t.test('lost answer after Shopify recorded the payment: SYNC_UNKNOWN, then reconciliation reads PAID and finalizes without resending',async()=>{
+   f.shopifyAdmin.state.payMode='lost';
+   const {a,id,session}=await approved();
+   const c=await refOf(a.reservationId);
+   assert.equal(c.shopify_payment_state,'SYNC_UNKNOWN');assert.equal(orderOf(c.shopify_order_id).financial,'PAID');
    f.shopifyAdmin.state.payMode='ok';
    const before=f.shopifyAdmin.state.requests.filter(r=>r.operation==='GroupDeliveryOrderPaid').length;
    const rec=await f.adminPost(session,'/admin/api/groups/'+id+'/charges/reconcile');
-   assert.equal(rec.status,200);assert.equal(rec.data.synced,2);
+   assert.equal(rec.data.synced,2);assert.equal(rec.data.summary.state,'PAID');assert.equal(rec.data.summary.syncRequired,0);
    assert.equal(f.shopifyAdmin.state.requests.filter(r=>r.operation==='GroupDeliveryOrderPaid').length,before,'already PAID: not recorded again');
-   assert.equal(cardcomCharges().length,2,'reconciliation never charges');
-   summary=rec.data.summary;assert.equal(summary.syncRequired,0);assert.equal(summary.state,'PAID');
+   assert.equal(orderOf(c.shopify_order_id).transactions.length,1,'exactly one payment transaction');
    assert.ok(orderOf(c.shopify_order_id).tags.includes('cardcom-tx-'+c.cardcom_transaction_id));
+  });
+  await t.test('payment record refused by Shopify (GATEWAY_NOT_FOUND): charged once, SYNC_REQUIRED, reconciliation records it once without a name',async()=>{
+   f.shopifyAdmin.state.payMode='gateway-not-found';
+   const {a,id,session}=await approved();
+   const c=await refOf(a.reservationId);
+   assert.equal(c.status,'SUCCEEDED');assert.equal(c.shopify_payment_state,'SYNC_REQUIRED');assert.ok(c.cardcom_transaction_id);
+   assert.equal(orderOf(c.shopify_order_id).financial,'PENDING','nothing recorded by the refusal');
+   assert.ok(!orderOf(c.shopify_order_id).tags.includes('cardcom-tx-'+c.cardcom_transaction_id),'tagged only after a verified record');
+   assert.equal((await f.send('/admin/api/groups/'+id,undefined,{Cookie:session.cookie})).data.group.charges.state,'PAYMENT_REVIEW_REQUIRED');
+   // Processing again while Shopify still refuses: no second charge, still SYNC_REQUIRED.
+   await f.payments.processCharges(id);await f.payments.idle();
+   assert.equal(cardcomCharges().length,2);assert.equal((await refOf(a.reservationId)).shopify_payment_state,'SYNC_REQUIRED');
+   f.shopifyAdmin.state.payMode='ok';
+   const before=f.shopifyAdmin.state.requests.filter(r=>r.operation==='GroupDeliveryOrderPaid'&&r.variables.id===c.shopify_order_id).length;
+   const rec=await f.adminPost(session,'/admin/api/groups/'+id+'/charges/reconcile');
+   assert.equal(rec.status,200);assert.equal(rec.data.synced,2);assert.equal(rec.data.summary.state,'PAID');
+   const pays=f.shopifyAdmin.state.requests.filter(r=>r.operation==='GroupDeliveryOrderPaid'&&r.variables.id===c.shopify_order_id);
+   assert.equal(pays.length,before+1,'recorded exactly once after the refusals');
+   assert.ok(!('paymentMethodName' in pays.at(-1)!.variables));
+   const o=orderOf(c.shopify_order_id);
+   assert.equal(o.financial,'PAID');assert.equal(o.outstanding,'0.00');
+   assert.ok(o.tags.includes('cardcom-tx-'+c.cardcom_transaction_id)&&o.tags.includes('gd-charge-'+c.external_uniq_tran_id),'traceable to the Cardcom transaction');
+   assert.equal(cardcomCharges().length,2,'reconciliation never charges');
   });
   await t.test('9. restart/lost answer after order creation: never a second order; reconciliation finds it, then one charge',async()=>{
    f.shopifyAdmin.state.createMode='lost';

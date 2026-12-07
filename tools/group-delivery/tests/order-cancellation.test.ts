@@ -73,7 +73,8 @@ test('Unpaid Shopify order is canceled and restocked after a definitive Cardcom 
    f.shopifyAdmin.state.payMode='network';
    const {a,id,session}=await approved();
    const c=await charge(a.reservationId);
-   assert.equal(c.status,'SUCCEEDED');assert.equal(c.shopify_payment_state,'SYNC_REQUIRED');assert.equal(c.shopify_cancel_state,null);
+   // 024: a network error after the payment request may have reached Shopify: SYNC_UNKNOWN (never re-sent).
+   assert.equal(c.status,'SUCCEEDED');assert.equal(c.shopify_payment_state,'SYNC_UNKNOWN');assert.equal(c.shopify_cancel_state,null);
    await f.payments.processCharges(id);await f.adminPost(session,'/admin/api/groups/'+id+'/charges/reconcile');await f.payments.idle();
    assert.equal(cancels(),0);
    await assert.rejects(f.db.query("UPDATE group_payment_charges SET shopify_cancel_state='ORDER_CANCEL_REQUIRED' WHERE status='SUCCEEDED'"));
@@ -193,13 +194,13 @@ test('Unpaid Shopify order is canceled and restocked after a definitive Cardcom 
    await f.payments.processCharges(id);await f.payments.idle();
    assert.equal(cardcomCalls(),0);assert.equal(creates(),2);
   });
-  await t.test('payment record verified: PAID with nothing outstanding, otherwise SYNC_REQUIRED',async()=>{
+  await t.test('payment record verified: PAID with nothing outstanding, otherwise SYNC_REVIEW (never recorded twice)',async()=>{
    for(const mode of ['partial','paid-outstanding'] as const){
     await f.db.query('TRUNCATE group_payment_charges, group_payment_reservations, group_members, delivery_groups CASCADE');
     f.shopifyAdmin.state.payMode=mode;
     const {a}=await approved();
     const c=await charge(a.reservationId);
-    assert.equal(c.status,'SUCCEEDED');assert.equal(c.shopify_payment_state,'SYNC_REQUIRED',mode);
+    assert.equal(c.status,'SUCCEEDED');assert.equal(c.shopify_payment_state,'SYNC_REVIEW',mode);assert.equal(c.shopify_sync_review_code,'NOT_PAID_AFTER_RECORD');assert.equal(c.shopify_sync_intent_open,true);
     assert.equal(c.shopify_cancel_state,null,'a paid charge is never canceled');
    }
    await f.db.query('TRUNCATE group_payment_charges, group_payment_reservations, group_members, delivery_groups CASCADE');
