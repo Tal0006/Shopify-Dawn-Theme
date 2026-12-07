@@ -46,8 +46,16 @@ test('External payment correction',{timeout:240000},async t=>{
    assert.deepEqual([r[1].voided,r[1].replaces_id,r[1].method,r[1].day,Number(r[1].amount_agorot)],[false,r[0].id,'BIT','2026-11-21',12730]);
    assert.equal((await one('SELECT order_state FROM group_members WHERE id=$1',[s.mid])).order_state,'LOCKED');
    await assert.rejects(()=>f.groups.update(s.id,s.token,{lines:[{variantId:'13',quantity:1}]}),(e:any)=>e.code==='ORDER_LOCKED');
-   const audit=(await all("SELECT action,detail,actor,amount_agorot FROM admin_audit WHERE subject=$1 AND result='OK' ORDER BY at,id",[s.mid])).map((a:any)=>[a.action,a.detail,a.actor]);
-   assert.deepEqual(audit,[['member.payment_attest','CASH',ADMIN],['member.payment_void','CORRECTED',ADMIN],['member.payment_attest','BIT',ADMIN]]);
+   // The void and the corrected record are written in one transaction, so their audit rows share one timestamp (NOW())
+   // and have no defined order between them (the id is random). Their relation is in member_payment_records
+   // (replaces_id, checked above) and in history() below; here: the original came first, then both in one transaction.
+   const audit=(await all("SELECT action,detail,actor,at FROM admin_audit WHERE subject=$1 AND result='OK' ORDER BY at",[s.mid]));
+   assert.equal(audit.length,3);
+   assert.deepEqual([audit[0].action,audit[0].detail,audit[0].actor],['member.payment_attest','CASH',ADMIN],'the original record first');
+   assert.equal(new Date(audit[1].at).getTime(),new Date(audit[2].at).getTime(),'void and correction in one transaction');
+   assert.ok(new Date(audit[1].at).getTime()>new Date(audit[0].at).getTime());
+   const row=(a:any)=>a.action+'|'+a.detail+'|'+a.actor;
+   assert.deepEqual(audit.slice(1).map(row).sort(),['member.payment_attest|BIT|'+ADMIN,'member.payment_void|CORRECTED|'+ADMIN].sort());
    const history=await orders.history(s.mid);
    assert.deepEqual(history.payments.map(p=>[p.voided,p.voidReason,p.correction]),[[true,'שיטת תשלום שגויה',false],[false,null,true]]);
   });
