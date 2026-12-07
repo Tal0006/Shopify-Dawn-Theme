@@ -138,10 +138,29 @@ const paymentChip=(status:string|null|undefined)=>status?' <span class="chip chi
 // Per-member stage after approval: Shopify order first, then the Cardcom charge, then the payment record in Shopify.
 export const CHARGE_LABELS:Record<string,string>={PENDING:'ממתין להזמנה ולחיוב',ORDER_CREATING:'יוצר הזמנה בשופיפיי',ORDER_UNKNOWN:'הזמנה לא ודאית – נדרשת בדיקה',
  ORDER_FAILED:'יצירת ההזמנה נכשלה – לא חויב',ORDER_CREATED:'הזמנה נוצרה בשופיפיי',IN_FLIGHT:'בחיוב',FAILED:'החיוב נכשל – ההזמנה לא שולמה',
- UNKNOWN:'תוצאת החיוב לא ודאית – נדרשת בדיקה',PAID:'שולם',FAILED_CANCELED:'החיוב נכשל – ההזמנה בוטלה והמלאי שוחרר',MISMATCH_CANCELED:'סכום ההזמנה שגוי – לא חויב, ההזמנה בוטלה והמלאי שוחרר',MISMATCH_CANCEL_REQUIRED:'סכום ההזמנה שגוי – לא חויב, נדרש ביטול ההזמנה בשופיפיי',FAILED_CANCEL_REQUIRED:'החיוב נכשל – נדרש ביטול ההזמנה בשופיפיי',SYNC_REQUIRED:'חויב בקארדקום – נדרש עדכון בשופיפיי'};
-const chargeKind=(c:any)=>c.status==='SUCCEEDED'?(c.shopifyPaymentState==='SYNCED'?'PAID':'SYNC_REQUIRED'):c.shopifyCancelState&&(c.status==='FAILED'||c.status==='ORDER_FAILED')?(c.status==='FAILED'?'FAILED':'MISMATCH')+(c.shopifyCancelState==='ORDER_CANCELED'?'_CANCELED':'_CANCEL_REQUIRED'):c.status;
-const chargeTone:Record<string,string>={PAID:'charged',FAILED_CANCELED:'canceled',FAILED_CANCEL_REQUIRED:'payment_failed',MISMATCH_CANCELED:'canceled',MISMATCH_CANCEL_REQUIRED:'payment_failed',SYNC_REQUIRED:'payment_failed',FAILED:'payment_failed',ORDER_FAILED:'payment_failed',UNKNOWN:'payment_failed',ORDER_UNKNOWN:'payment_failed'};
+ UNKNOWN:'תוצאת החיוב לא ודאית – נדרשת בדיקה',PAID:'שולם',FAILED_CANCELED:'החיוב נכשל – ההזמנה בוטלה והמלאי שוחרר',MISMATCH_CANCELED:'סכום ההזמנה שגוי – לא חויב, ההזמנה בוטלה והמלאי שוחרר',MISMATCH_CANCEL_REQUIRED:'סכום ההזמנה שגוי – לא חויב, נדרש ביטול ההזמנה בשופיפיי',FAILED_CANCEL_REQUIRED:'החיוב נכשל – נדרש ביטול ההזמנה בשופיפיי',SYNC_REQUIRED:'חויב בקארדקום – נדרש עדכון בשופיפיי',
+ SYNCING:'חויב בקארדקום – מעדכן את שופיפיי',SYNC_UNKNOWN:'חויב בקארדקום – עדכון התשלום בשופיפיי לא ודאי',SYNC_REVIEW:'חויב בקארדקום – נדרשת בדיקה ידנית של התשלום בשופיפיי'};
+const chargeKind=(c:any)=>c.status==='SUCCEEDED'?(c.shopifyPaymentState==='SYNCED'?'PAID':['SYNCING','SYNC_UNKNOWN','SYNC_REVIEW'].includes(c.shopifyPaymentState)?c.shopifyPaymentState:'SYNC_REQUIRED'):c.shopifyCancelState&&(c.status==='FAILED'||c.status==='ORDER_FAILED')?(c.status==='FAILED'?'FAILED':'MISMATCH')+(c.shopifyCancelState==='ORDER_CANCELED'?'_CANCELED':'_CANCEL_REQUIRED'):c.status;
+const chargeTone:Record<string,string>={PAID:'charged',FAILED_CANCELED:'canceled',FAILED_CANCEL_REQUIRED:'payment_failed',MISMATCH_CANCELED:'canceled',MISMATCH_CANCEL_REQUIRED:'payment_failed',SYNC_REQUIRED:'payment_failed',SYNC_UNKNOWN:'payment_failed',SYNC_REVIEW:'payment_failed',FAILED:'payment_failed',ORDER_FAILED:'payment_failed',UNKNOWN:'payment_failed',ORDER_UNKNOWN:'payment_failed'};
+// SYNC_REVIEW: what the service verified (shopify_sync_review_code), never an instruction to change the payment state.
+// The case stays blocked: the service finalizes it only if Shopify itself shows the order paid in full. Elapsed time, a
+// PENDING order or no visible transaction do not prove that an earlier payment-recording request cannot still complete.
+const SYNC_REVIEW_EVIDENCE:Record<string,string>={
+ PAYMENT_NOT_FOUND:'בבדיקה האחרונה שופיפיי לא הציג תשלום או עסקה בהזמנה. אין בכך הוכחה שבקשת הרישום הקודמת נכשלה.',
+ TRANSACTION_NOT_SETTLED:'בבדיקה האחרונה הייתה בהזמנה עסקת תשלום שעדיין לא הסתיימה.',
+ TRANSACTION_EXISTS:'לפני שנשלח רישום תשלום כבר הייתה בהזמנה עסקת תשלום.',
+ OUTSTANDING_MISMATCH:'היתרה לתשלום בהזמנה שונה מסכום החיוב בקארדקום.',
+ NOT_PAID_AFTER_RECORD:'שופיפיי קיבל את רישום התשלום, אך ההזמנה לא שולמה במלואה.',
+ ORDER_CANCELLED:'ההזמנה בוטלה בשופיפיי.'};
+const syncReviewEvidence=(c:any)=>{
+ const code=String(c.shopifySyncReview||'');
+ const seen=SYNC_REVIEW_EVIDENCE[code]??(code.startsWith('ORDER_STATUS_')?'מצב התשלום בהזמנה בשופיפיי: '+code.slice(13)+'.':'נדרשת בדיקה ('+code+').');
+ const attempts=Number(c.shopifySyncAttempts)||0;
+ const sent=c.shopifySyncIntentOpen?'נשלחו '+attempts+' בקשות רישום תשלום; ייתכן שהאחרונה נקלטה או עדיין תיקלט.':attempts?'בקשות רישום תשלום קודמות נדחו על ידי שופיפיי.':'לא נשלחה בקשת רישום תשלום.';
+ return seen+' '+sent+' חסום לבדיקה.';
+};
 const chargeChip=(c:any)=>{const kind=chargeKind(c);return ' <span class="chip chip--pay-'+escape(chargeTone[kind]||'charge_pending')+'">'+escape(CHARGE_LABELS[kind]||kind)+'</span>'+
+ (kind==='SYNC_REVIEW'?' <span class="muted">'+escape(syncReviewEvidence(c))+'</span>':'')+
  (c.shopifyOrderName?' <span class="tag" dir="ltr">'+escape(c.shopifyOrderName)+'</span>':'');};
 // Charges card for a group with card reservations: before approval it explains what approval does; after approval it
 // shows counts and sums per outcome, and the two idempotent actions (send charges not started; ask Cardcom about
@@ -156,14 +175,16 @@ function chargesCard(g:any,csrf:string){
   (g.paymentsAvailable?'':'<p class="notice notice--error" role="alert">חיוב בכרטיסי אשראי אינו זמין כרגע (הגדרות קארדקום חסרות). לא ניתן לאשר את הקבוצה.</p>')+shopify+'</section>';
  const fact=(label:string,value:string)=>'<div><dt>'+escape(label)+'</dt><dd>'+value+'</dd></div>';
  const actions=(c.pending?'<form method="post" action="'+escape(base+'/charges/process')+'"><input type="hidden" name="csrf" value="'+escape(csrf)+'"><button class="btn btn--quiet" data-once>המשך חיובים שטרם נשלחו</button></form>':'')+
-  (c.unknown||c.orderUnknown||c.syncRequired||c.cancelRequired?'<form method="post" action="'+escape(base+'/charges/reconcile')+'"><input type="hidden" name="csrf" value="'+escape(csrf)+'"><button class="btn btn--quiet" data-once>בדיקה מול קארדקום ושופיפיי (ללא חיוב)</button></form>':'');
+  (c.unknown||c.orderUnknown||c.syncRequired||c.syncUnknown||c.syncReview||c.cancelRequired?'<form method="post" action="'+escape(base+'/charges/reconcile')+'"><input type="hidden" name="csrf" value="'+escape(csrf)+'"><button class="btn btn--quiet" data-once>בדיקה מול קארדקום ושופיפיי (ללא חיוב)</button></form>':'');
  return '<section class="card" aria-labelledby="charges-title"><div class="section-head"><h2 id="charges-title">חיובים</h2>'+
    (c.state?'<span class="chip chip--paystate-'+escape(String(c.state).toLowerCase())+'">'+escape(PAYMENT_STATE_LABELS[c.state]||c.state)+'</span>':'')+'</div>'+
   '<dl class="facts">'+fact('משתתפים לחיוב',String(c.members))+fact('חיובים שהצליחו',c.succeeded+' · '+escape(money(c.paidAgorot)))+fact('חיובים שנכשלו',c.failed+' · '+escape(money(c.failedAgorot)))+
    fact('תוצאה לא ודאית',c.unknown+' · '+escape(money(c.unknownAgorot)))+fact('בתהליך',c.pending+' · '+escape(money(c.pendingAgorot)))+fact('סך הכול שולם',escape(money(g.paidTotalAgorot)))+
-   fact('הזמנות שופיפיי שנוצרו',String(c.ordersCreated))+fact('יצירת הזמנה נכשלה (לא חויבו)',String(c.orderFailed))+fact('הזמנה לא ודאית',String(c.orderUnknown))+fact('נדרש עדכון תשלום בשופיפיי',String(c.syncRequired))+fact('הזמנות שבוטלו (מלאי שוחרר)',String(c.ordersCanceled))+fact('נדרש ביטול הזמנה',String(c.cancelRequired))+'</dl>'+
+   fact('הזמנות שופיפיי שנוצרו',String(c.ordersCreated))+fact('יצירת הזמנה נכשלה (לא חויבו)',String(c.orderFailed))+fact('הזמנה לא ודאית',String(c.orderUnknown))+fact('נדרש עדכון תשלום בשופיפיי',String(c.syncRequired))+fact('רישום תשלום לא ודאי',String(c.syncUnknown??0))+fact('רישום תשלום חסום לבדיקה',String(c.syncReview??0))+fact('הזמנות שבוטלו (מלאי שוחרר)',String(c.ordersCanceled))+fact('נדרש ביטול הזמנה',String(c.cancelRequired))+'</dl>'+
   (c.cancelRequired?'<p class="notice notice--error" role="alert">יש הזמנות של חיובים שנכשלו שעדיין לא בוטלו בשופיפיי, והמלאי שלהן תפוס. הבדיקה מול קארדקום ושופיפיי תנסה לבטל אותן בלבד, בלי חיוב ובלי הזמנה חדשה.</p>':'')+
   (c.syncRequired?'<p class="notice notice--error" role="alert">יש משתתפים שחויבו בקארדקום אך ההזמנה שלהם בשופיפיי עדיין לא מסומנת כשולמה. הבדיקה מול קארדקום ושופיפיי תנסה לעדכן רק את שופיפיי, בלי חיוב נוסף.</p>':'')+
+  (c.syncUnknown?'<p class="notice notice--error" role="alert">יש משתתפים שתוצאת רישום התשלום שלהם בשופיפיי עדיין לא ידועה: ייתכן שהתשלום כבר נרשם. אין לסמן את ההזמנות האלה כשולמות, לנסות לרשום עבורן תשלום שוב, לבצע החזר או לשנות בכל דרך אחרת את מצב התשלום שלהן, בשופיפיי או בקארדקום, עד שהתוצאה תתברר. המערכת לא תשלח עבורן רישום תשלום נוסף; הבדיקה מול קארדקום ושופיפיי רק קוראת את מצב ההזמנה.</p>':'')+
+  (c.syncReview?'<p class="notice notice--error" role="alert">יש משתתפים שרישום התשלום שלהם בשופיפיי חסום לבדיקה. ליד כל משתתף מופיע מה המערכת ראתה. המערכת לא תשלח עבורם רישום תשלום נוסף, ותסיים את הטיפול רק אם שופיפיי עצמו יציג את ההזמנה כשולמה במלואה. זמן שחלף, הזמנה שממתינה לתשלום או היעדר עסקה גלויה אינם מוכיחים שבקשת רישום קודמת לא תושלם. שינוי ידני של מצב התשלום (כולל סימון כשולמה, החזר או ביטול) מחייב קודם הוכחה עצמאית שהוא בטוח, כולל אישור שאף בקשת רישום קודמת לא יכולה עוד להתבצע. כל עוד זה לא הוכח, ההזמנה נשארת חסומה לבדיקה ואין לשנות בה דבר.</p>':'')+
   (c.orderUnknown?'<p class="notice notice--error" role="alert">יש הזמנות שתוצאת יצירתן לא ידועה. הן לא ייווצרו שוב ולא יחויבו לפני בדיקה.</p>':'')+
   (c.unknown?'<p class="notice notice--error" role="alert">יש חיובים שתוצאתם לא ידועה (למשל ניתוק תקשורת). הם לא יישלחו שוב אוטומטית. יש לבדוק אותם מול קארדקום לפני כל פעולה נוספת.</p>':'')+
   (c.failed?'<p class="muted">חיובים שנכשלו לא נשלחים שוב. ניסיון חוזר ללקוחות שנכשלו עדיין אינו זמין במסך זה; יש ליצור קשר עם הלקוחות.</p>':'')+

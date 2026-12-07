@@ -80,8 +80,11 @@ export function fakeCardcom(){
 type ShopifyMode='ok'|'rejected'|'network'|'lost'|'not-executed'|'wrong-total';
 // Fake Shopify GraphQL Admin: orderCreate, orders(query:tag), order(id), orderCreateManualPayment, tagsAdd, orderCancel.
 export function fakeShopifyAdmin(){
- const state={requests:[] as {operation:string;variables:any;headers:any}[],orders:new Map<string,{id:string;name:string;createdAt:string;tags:string[];financial:string;total:string;outstanding:string;cancelledAt:string|null;restocked:boolean;input:any}>(),
-  createMode:'ok' as ShopifyMode,payMode:'ok' as 'ok'|'network'|'lost'|'rejected'|'partial'|'paid-outstanding',
+ const state={requests:[] as {operation:string;variables:any;headers:any}[],orders:new Map<string,{id:string;name:string;createdAt:string;tags:string[];financial:string;total:string;outstanding:string;cancelledAt:string|null;restocked:boolean;input:any;transactions:{kind:string;status:string}[]}>(),
+  // gateway-not-found: Shopify refuses the payment record as production did for an unknown payment method name.
+  createMode:'ok' as ShopifyMode,payMode:'ok' as 'ok'|'network'|'lost'|'rejected'|'partial'|'paid-outstanding'|'gateway-not-found'|'not-executed'|'pending-transaction'|'internal-error',
+  // Test hooks for the payment record: before (called when the request arrives, may wait), statusMode (read failures).
+  payHook:null as null|((orderId:string)=>Promise<void>|void),statusMode:'ok' as 'ok'|'network',
   // async: orderCancel is accepted; the job completes only when a test calls completeCancels().
   cancelMode:'ok' as 'ok'|'network'|'rejected'|'async',pendingCancels:new Set<string>(),next:1001,
   // Token endpoint (client credentials grant): mode, granted scope, issued and currently valid tokens.
@@ -109,7 +112,7 @@ export function fakeShopifyAdmin(){
    if(state.createMode==='rejected')return json({data:{orderCreate:{order:null,userErrors:[{field:['order','lineItems'],message:'not enough stock',code:'INVENTORY_NOT_AVAILABLE'}]}}});
    const total=body.variables.order.lineItems.reduce((sum:number,l:any)=>sum+Math.round(Number(l.priceSet.shopMoney.amount)*100)*l.quantity,0);
    const order={id:'gid://shopify/Order/'+state.next,name:'#'+state.next++,createdAt:new Date().toISOString(),tags:body.variables.order.tags,financial:'PENDING',
-    total:((state.createMode==='wrong-total'?total+1170:total)/100).toFixed(2),outstanding:'',cancelledAt:null as string|null,restocked:false,input:body.variables};
+    total:((state.createMode==='wrong-total'?total+1170:total)/100).toFixed(2),outstanding:'',cancelledAt:null as string|null,restocked:false,input:body.variables,transactions:[] as {kind:string;status:string}[]};
    order.outstanding=order.total;
    state.orders.set(order.id,order);
    if(state.createMode==='lost')throw TypeError('socket hang up');
@@ -120,8 +123,9 @@ export function fakeShopifyAdmin(){
    return json({data:{orders:{nodes:[...state.orders.values()].filter(o=>o.tags.includes(tag!)).map(view)}}});
   }
   if(operation==='GroupDeliveryOrderStatus'){
+   if(state.statusMode==='network')throw TypeError('fetch failed');
    const o=state.orders.get(body.variables.id);
-   return json({data:{order:o?{id:o.id,displayFinancialStatus:o.financial,cancelledAt:o.cancelledAt,totalOutstandingSet:{shopMoney:{amount:o.outstanding,currencyCode:'ILS'}}}:null}});
+   return json({data:{order:o?{id:o.id,displayFinancialStatus:o.financial,cancelledAt:o.cancelledAt,totalOutstandingSet:{shopMoney:{amount:o.outstanding,currencyCode:'ILS'}},transactions:o.transactions.map(t=>({...t}))}:null}});
   }
   if(operation==='GroupDeliveryOrderCancel'){
    timeline.push('shopify:cancel:'+body.variables.orderId);
@@ -135,9 +139,20 @@ export function fakeShopifyAdmin(){
   if(operation==='GroupDeliveryOrderPaid'){
    timeline.push('shopify:paid:'+body.variables.id);
    const o=state.orders.get(body.variables.id)!;
+   if(state.payHook)await state.payHook(o.id);
    if(state.payMode==='network')throw TypeError('fetch failed');
+   if(state.payMode==='not-executed')return json({errors:[{message:'Throttled',extensions:{code:'THROTTLED'}}]});
+   // Shopify accepted the payment but it is still processing: the order is not PAID yet.
+   if(state.payMode==='pending-transaction'){o.transactions.push({kind:'SALE',status:'PENDING'});throw TypeError('socket hang up');}
+   // Like the production store (verified 2026-12-07): it has no manual payment method for Cardcom, so any payment
+   // method name is refused. Nothing is recorded.
+   if(state.payMode==='gateway-not-found'||'paymentMethodName' in body.variables||/paymentMethodName/.test(body.query))
+    return json({data:{orderCreateManualPayment:{order:null,userErrors:[{field:['paymentMethodName'],message:'Gateway not found',code:'GATEWAY_NOT_FOUND'}]}}});
    if(state.payMode==='rejected'||o.financial==='PAID')return json({data:{orderCreateManualPayment:{order:null,userErrors:[{field:['id'],message:'Order cannot be paid.'}]}}});
    o.financial=state.payMode==='partial'?'PARTIALLY_PAID':'PAID';o.outstanding=state.payMode==='partial'||state.payMode==='paid-outstanding'?'1.00':'0.00';
+   o.transactions.push({kind:'SALE',status:'SUCCESS'});
+   // Shopify applied it but answered with a top-level error (HTTP 200): the outcome looks like a failure.
+   if(state.payMode==='internal-error')return json({data:{orderCreateManualPayment:null},errors:[{message:'Internal error',extensions:{code:'INTERNAL_SERVER_ERROR'}}]});
    if(state.payMode==='lost')throw TypeError('socket hang up');
    return json({data:{orderCreateManualPayment:{order:{id:o.id,displayFinancialStatus:'PAID'},userErrors:[]}}});
   }

@@ -59,7 +59,10 @@ test('Migration 018 on a disposable database with production-shaped data',{timeo
 
  await t.test('applied by the start-up runner: registered, every existing value unchanged, BASELINE backfilled',async()=>{
   await migrate(wrap(db));
-  assert.deepEqual((await rows(db,'SELECT max(name) AS last,count(*)::int AS n FROM schema_migrations'))[0],{last:'018_order_lifecycle.sql',n:18});
+  // 018 and every later migration (e.g. 019) are applied by the runner, each once.
+  const files=(await readdir(MIG)).filter(n=>/^\d+.*\.sql$/.test(n)).sort();
+  assert.ok(await rows(db,"SELECT 1 FROM schema_migrations WHERE name='018_order_lifecycle.sql'").then(r=>r.length===1));
+  assert.deepEqual((await rows(db,'SELECT max(name) AS last,count(*)::int AS n FROM schema_migrations'))[0],{last:files.at(-1),n:files.length});
   assert.deepEqual(await fingerprint(db),before,'no existing row or value changed');
   assert.deepEqual((await rows(db,"SELECT count(*)::int AS n FROM group_members WHERE order_state<>'OPEN' OR locked_at IS NOT NULL OR locked_reason IS NOT NULL"))[0].n,0,'every order stays open');
   const versions=await rows(db,"SELECT count(*)::int AS n,bool_and(v.source='BASELINE' AND v.cart_snapshot=m.cart_snapshot AND v.amount_agorot=m.pledged_total_agorot) AS same FROM member_cart_versions v JOIN group_members m ON m.id=v.member_id");
@@ -93,7 +96,7 @@ test('Migration 018 on a disposable database with production-shaped data',{timeo
  await t.test('the runner again: nothing to apply',async()=>{
   const n0=(await rows(db,'SELECT count(*)::int AS n FROM member_cart_versions'))[0].n;
   await migrate(wrap(db));
-  assert.equal((await rows(db,'SELECT count(*)::int AS n FROM schema_migrations'))[0].n,18);
+  assert.equal((await rows(db,'SELECT count(*)::int AS n FROM schema_migrations'))[0].n,(await readdir(MIG)).filter(n=>/^\d+.*\.sql$/.test(n)).length);
   assert.equal((await rows(db,'SELECT count(*)::int AS n FROM member_cart_versions'))[0].n,n0,'no second backfill');
  });
 });

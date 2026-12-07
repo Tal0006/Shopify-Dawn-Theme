@@ -291,7 +291,7 @@ test('Group Delivery card reservation and charging (Cardcom mocked)',{timeout:24
    assert.deepEqual(await state(lost),{payment_status:'CHARGE_PENDING',status:'UNKNOWN'});
    assert.deepEqual(await state(down),{payment_status:'CHARGE_PENDING',status:'UNKNOWN'});
    let summary=(await f.send('/admin/api/groups/'+id,undefined,{Cookie:session.cookie})).data.group.charges;
-   assert.deepEqual(summary,{state:'PAYMENT_REVIEW_REQUIRED',members:4,succeeded:1,failed:1,unknown:2,pending:0,paidAgorot:12500,failedAgorot:12500,unknownAgorot:25000,pendingAgorot:0,ordersCreated:4,orderFailed:0,orderUnknown:0,syncRequired:0,cancelRequired:0,ordersCanceled:1});
+   assert.deepEqual(summary,{state:'PAYMENT_REVIEW_REQUIRED',members:4,succeeded:1,failed:1,unknown:2,pending:0,paidAgorot:12500,failedAgorot:12500,unknownAgorot:25000,pendingAgorot:0,ordersCreated:4,orderFailed:0,orderUnknown:0,syncRequired:0,syncUnknown:0,syncReview:0,cancelRequired:0,ordersCanceled:1});
    assert.equal(Number((await groupRow(id)).paid_total_agorot),12500,'only confirmed charges are paid');
    // No automatic retry: processing again sends nothing.
    const sent=charges().length;
