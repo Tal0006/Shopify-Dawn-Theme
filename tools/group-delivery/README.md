@@ -500,8 +500,28 @@ These were checked against the v11 OpenAPI (`https://secure.cardcom.solutions/sw
 6. Make a test card decline the charge and check that the order stays unpaid and the group shows PAYMENT_REVIEW_REQUIRED.
 7. Temporarily break the client secret after a charge to force SYNC_REQUIRED (no token: nothing sent), restore it, and check that reconciliation marks the order Paid with exactly one transaction.
 
+## Shopify invoices for approved groups (Draft Orders, off by default)
+
+`DRAFT_INVOICES_ENABLED=true` (with the Shopify client credentials and the `write_draft_orders` scope) adds a "חשבוניות תשלום ב־Shopify" section to the group page of approved groups without cards (`src/draft-invoices.ts`, `src/invoices-page.ts`, migrations 030 and 031).
+
+- The owner sets one shipping amount per group, then issues one invoice per order (or all at once). The shipping amount is stored on the group and is the only one an invoice can carry. It cannot change once invoices exist; a request that names an amount is refused.
+- The default deadline is 48 hours (`DRAFT_INVOICE_PAY_HOURS`); the owner may choose 1 to 336 hours. A deadline is never extended: to change it, cancel the invoice and issue a new one.
+- The payment link is shown to the owner (copy button) and to the customer with the order's receipt, only while the invoice is open, before its deadline, and the order is unchanged. Nothing is emailed or messaged.
+- An invoice that does not match the approved order goes to REVIEW: no link, a reason for the owner, and "in review" for the customer (never "unpaid"). The owner can check it again or cancel it. Cancelling is refused once a Shopify order is attached, because money may be real; resolve that in Shopify.
+- Payment is recorded only from a fresh Shopify read: by the owner's "בדיקת מצב", by the periodic sweep (`DRAFT_INVOICE_SWEEP_MINUTES`), or after a verified webhook. The webhook at `POST /webhooks/shopify/invoices` checks the HMAC with `SHOPIFY_CLIENT_SECRET` and the shop domain, and ignores replays (`X-Shopify-Webhook-Id`). Its body only names the invoice to read again.
+- "Paid" on the order is not enough. Its OrderTransactions must show the full invoice total received:
+  - successful SALE/CAPTURE transactions only;
+  - not a manual payment gateway (`manualPaymentGateway`), so "mark as paid" never counts;
+  - a gateway listed in `DRAFT_INVOICE_PAYMENT_GATEWAYS` (empty by default, so every payment waits for the owner);
+  - in ILS, with no refunds and no more than the total.
+
+  Anything else, including missing, unreadable or more than 20 transactions, goes to REVIEW.
+- A paid invoice writes one `SHOPIFY_CHECKOUT` payment record (products and shipping) and locks the order. A later correction of that record must use the same total.
+- Switching the flag off stops new invoices and customer links. Invoices that already exist are still reconciled, closed at their deadline and cancellable while the Shopify credentials are set. The webhook only stores deliveries that name a live invoice.
+- Setup that is not done here: `DRAFT_INVOICE_PAYMENT_GATEWAYS` for production (the Cardcom Shopify payments app's exact gateway name, read from a real paid invoice order); the webhook subscriptions (topics `orders/paid`, `orders/updated`, `draft_orders/update`) and the `write_draft_orders` scope on the production app.
+
 ## Phase 2 integration points - intentionally not implemented
 
 Not implemented yet: retrying failed charges, refunds and order cancellation from this service, and Shopify customer notifications.
 
-No Draft Orders, payment links, checkout changes, shipping-rate changes or delivery creation exist. Shopify Admin calls are limited to the order mutations above, and happen only for Cardcom card groups after admin approval.
+No checkout changes, shipping-rate changes or delivery creation exist. Shopify Admin calls are limited to the order mutations above (Cardcom card groups after admin approval) and, when enabled, the Draft Order invoices above.

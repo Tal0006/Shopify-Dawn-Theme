@@ -10,6 +10,10 @@ SET LOCAL lock_timeout='5s';
 LOCK TABLE member_payment_records IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE member_draft_orders IN ACCESS EXCLUSIVE MODE;
 DO $$ BEGIN
+ -- 031 builds on this table (group shipping amounts, a trigger on it): ops/rollback-031-group-invoice-shipping.sql first.
+ IF EXISTS(SELECT 1 FROM schema_migrations WHERE name='031_group_invoice_shipping.sql') THEN
+  RAISE EXCEPTION 'rollback refused: roll back 031 first';
+ END IF;
  IF EXISTS(SELECT 1 FROM member_draft_orders) THEN
   RAISE EXCEPTION 'rollback refused: draft order invoices exist';
  END IF;

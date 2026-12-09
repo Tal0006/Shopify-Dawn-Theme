@@ -39,8 +39,9 @@ const table=async(db:PGlite,name:string)=>({
  triggers:await rows(db,'SELECT tgname FROM pg_trigger WHERE tgrelid=$1::regclass AND NOT tgisinternal ORDER BY tgname',[name]),
 });
 const schema=async(db:PGlite)=>({records:await table(db,'member_payment_records'),invoices:await table(db,'member_draft_orders')});
+// 031 (applied by the same runner) adds the invoice_shipping_* columns to groups; they are compared in migration-031.test.ts.
 const fingerprint=async(db:PGlite)=>JSON.stringify({
- groups:await rows(db,'SELECT * FROM delivery_groups ORDER BY id'),members:await rows(db,'SELECT * FROM group_members ORDER BY id'),
+ groups:(await rows(db,'SELECT * FROM delivery_groups ORDER BY id')).map(({invoice_shipping_agorot,invoice_shipping_set_at,invoice_shipping_set_by,...g})=>g),members:await rows(db,'SELECT * FROM group_members ORDER BY id'),
  records:await rows(db,'SELECT * FROM member_payment_records ORDER BY id'),carts:await rows(db,'SELECT * FROM member_cart_versions ORDER BY id')});
 
 // Two groups with orders and one payment record per 018 method (one of them voided and replaced), as production holds.
@@ -75,6 +76,8 @@ const claim=async(db:PGlite,member:string,group:string,over:Record<string,unknow
  const v:Record<string,unknown>={id:randomUUID(),member_id:member,group_id:group,reference:'r'+randomUUID().replace(/-/g,'').slice(0,20),status:'CREATING',
   amount_agorot:14000,shipping_agorot:1500,cart_fingerprint:FP,pay_by:at(48*60),reserve_until:at(24*60),created_by:SESSION,created_at:at(0),updated_at:at(0),...over};
  const keys=Object.keys(v);
+ // 031: an invoice carries its group's stored shipping amount (set here the first time, as the owner would).
+ await db.query("UPDATE delivery_groups SET invoice_shipping_agorot=$2,invoice_shipping_set_at=NOW(),invoice_shipping_set_by='session:test' WHERE id=$1 AND invoice_shipping_agorot IS NULL",[group,v.shipping_agorot]).catch(()=>{});
  await db.query('INSERT INTO member_draft_orders('+keys.join(',')+') VALUES('+keys.map((_,i)=>'$'+(i+1)).join(',')+')',Object.values(v));
  return v.id as string;
 };
@@ -140,10 +143,11 @@ test('Migration 030 invoice rules: constraints, uniqueness and lifecycle',{timeo
  await t.test('a valid claim; invalid values are refused',async()=>{
   const id=await claim(db,m[1],g);
   assert.equal((await rows(db,'SELECT status FROM member_draft_orders WHERE id=$1',[id]))[0].status,'CREATING');
+  // 031's insert trigger (the group's shipping amount) may refuse a wrong shipping amount before 030's checks do.
   const bad:[Record<string,unknown>,RegExp][]=[
    [{reference:'UPPER-CASE-REF'},/reference_check/],[{reference:'short'},/reference_check/],
-   [{amount_agorot:0},/amount_agorot_check/],[{shipping_agorot:-1},/shipping_agorot_check/],
-   [{shipping_agorot:14000},/shipping_within_amount/],[{reserve_until:at(49*60)},/deadlines/],[{pay_by:at(0)},/deadlines/],
+   [{amount_agorot:0},/amount_agorot_check/],[{shipping_agorot:-1},/shipping_agorot_check|group's shipping amount/],
+   [{shipping_agorot:14000},/shipping_within_amount|group's shipping amount/],[{reserve_until:at(49*60)},/deadlines/],[{pay_by:at(0)},/deadlines/],
    [{cart_fingerprint:'abc'},/cart_fingerprint_check/],[{created_by:'x'},/created_by_check/],
    [{status:'OPEN',draft_order_id:'gid://shopify/DraftOrder/1',invoice_url:'https://example.myshopify.com/i',opened_at:at(0)},/must start CREATING/],
    [{draft_order_id:'gid://shopify/DraftOrder/1'},/member_draft_orders_state/],
@@ -213,12 +217,19 @@ test('Migration 030 invoice rules: constraints, uniqueness and lifecycle',{timeo
 
 test('Manual rollback of 030 (ops/rollback-030-member-draft-orders.sql)',{timeout:300000},async t=>{
  const script=await readFile(new URL('../ops/rollback-030-member-draft-orders.sql',import.meta.url),'utf8');
- const rollback=async(db:PGlite)=>{try{await db.exec(script);}catch(e){await db.exec('ROLLBACK').catch(()=>{});throw e;}};
+ const script031=await readFile(new URL('../ops/rollback-031-group-invoice-shipping.sql',import.meta.url),'utf8');
+ const exec=async(db:PGlite,sql:string)=>{try{await db.exec(sql);}catch(e){await db.exec('ROLLBACK').catch(()=>{});throw e;}};
+ // 031 is rolled back first (it refuses while a group has a shipping amount; these databases have none).
+ const rollback=async(db:PGlite)=>{
+  if((await rows(db,"SELECT 1 FROM schema_migrations WHERE name='031_group_invoice_shipping.sql'")).length&&!(await rows(db,'SELECT 1 FROM delivery_groups WHERE invoice_shipping_agorot IS NOT NULL')).length)await exec(db,script031);
+  await exec(db,script);
+ };
  await t.test('refused, changing nothing, once an invoice exists',async()=>{
   const db=await through('024_payment_sync_claims.sql');const ids=await seed(db);await migrate(wrap(db));
   await claim(db,ids.members[1],ids.groups[0]);
   const s=await schema(db);
-  await assert.rejects(rollback(db),/rollback refused: draft order invoices exist/);
+  // With 031 applied the group has a shipping amount, so 031 cannot be rolled back and 030 refuses first.
+  await assert.rejects(rollback(db),/rollback refused: (draft order invoices exist|roll back 031 first)/);
   assert.deepEqual(await schema(db),s);
   await db.close();
  });

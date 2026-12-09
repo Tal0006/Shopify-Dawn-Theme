@@ -55,7 +55,12 @@ export interface DraftInvoiceInput {
  reserveInventoryUntil:Date;
 }
 export type DraftStatus='OPEN'|'INVOICE_SENT'|'COMPLETED';
-export type DraftOrderLink={id:string;name:string;financialStatus:string;cancelledAt:string|null;totalAgorot:bigint;outstandingAgorot:bigint;test:boolean};
+// One OrderTransaction as Shopify reports it (Admin GraphQL OrderTransaction: kind, status, gateway, manualPaymentGateway,
+// test, amountSet). Values are kept as reported; deciding what counts as a verified checkout payment is the service's job.
+export type OrderPayment={id:string;kind:string;status:string;gateway:string|null;manual:boolean;test:boolean;agorot:bigint;currency:string};
+// transactions: null when Shopify returned no readable list (never treated as paid); truncated: more than TX_READ exist.
+export type PaymentEvidence={transactions:OrderPayment[]|null;transactionsTruncated:boolean};
+export type DraftOrderLink={id:string;name:string;financialStatus:string;cancelledAt:string|null;totalAgorot:bigint;outstandingAgorot:bigint;test:boolean}&PaymentEvidence;
 export type DraftSnapshot={
  id:string;name:string;status:DraftStatus;ready:boolean;
  invoiceUrl:string|null;
@@ -65,7 +70,7 @@ export type DraftSnapshot={
  lines:{variantId:string|null;quantity:number;unitAgorot:bigint}[];linesTruncated:boolean;
  order:DraftOrderLink|null;
 };
-export type TaggedOrder={id:string;name:string;financialStatus:string;cancelledAt:string|null;totalAgorot:bigint;test:boolean;sourceName:string|null};
+export type TaggedOrder={id:string;name:string;financialStatus:string;cancelledAt:string|null;totalAgorot:bigint;test:boolean;sourceName:string|null}&PaymentEvidence;
 export type DraftCreateOutcome={state:'CREATED';draft:DraftSnapshot}|{state:'REJECTED';code:string;fields:string[]};
 // DELETED: Shopify answered with this draft's deletedId. REFUSED: Shopify answered with userErrors and did not delete;
 // the draft may still be payable. The code is a best-effort label from the message text; callers act on a fresh read.
@@ -92,17 +97,33 @@ const agorotOf=(amount:unknown)=>{
 };
 const PRE_EXECUTION_ERRORS=new Set(['THROTTLED','MAX_COST_EXCEEDED','ACCESS_DENIED']);
 const amount=(f:string)=>f+'{shopMoney{amount}}';
+// read_orders (included in write_orders). One more than the service ever accepts, so a longer list is seen as truncated.
+export const TX_READ=20;
+const TX_FIELDS=`transactions(first:${TX_READ+1}){id kind status gateway manualPaymentGateway test amountSet{shopMoney{amount currencyCode}}}`;
+const ORDER_TX_ID=/^gid:\/\/shopify\/OrderTransaction\/[1-9]\d{0,19}$/;
+// A list that cannot be read exactly is reported as missing (null): the payment then needs the owner, never recorded.
+export function paymentEvidence(list:unknown):PaymentEvidence{
+ if(!Array.isArray(list))return {transactions:null,transactionsTruncated:false};
+ const out:OrderPayment[]=[];
+ for(const t of list.slice(0,TX_READ)){
+  const agorot=agorotOf(t?.amountSet?.shopMoney?.amount),currency=t?.amountSet?.shopMoney?.currencyCode;
+  if(typeof t?.id!=='string'||!ORDER_TX_ID.test(t.id)||typeof t.kind!=='string'||typeof t.status!=='string'||(t.gateway!==null&&typeof t.gateway!=='string')
+   ||typeof t.manualPaymentGateway!=='boolean'||typeof t.test!=='boolean'||agorot===null||typeof currency!=='string')return {transactions:null,transactionsTruncated:false};
+  out.push({id:t.id,kind:t.kind,status:t.status,gateway:t.gateway?String(t.gateway).slice(0,100):null,manual:t.manualPaymentGateway,test:t.test,agorot,currency});
+ }
+ return {transactions:out,transactionsTruncated:list.length>TX_READ};
+}
 const DRAFT_FIELDS=`id name status ready invoiceUrl completedAt reserveInventoryUntil taxesIncluded tags
  totalPriceSet{shopMoney{amount currencyCode}} ${amount('subtotalPriceSet')} ${amount('totalTaxSet')} ${amount('totalShippingPriceSet')}
  shippingLine{title custom ${amount('originalPriceSet')}}
  lineItems(first:${LINES_READ}){nodes{quantity variant{id} ${amount('originalUnitPriceSet')}}}
- order{id name test displayFinancialStatus cancelledAt totalPriceSet{shopMoney{amount currencyCode}} ${amount('totalOutstandingSet')}}`;
+ order{id name test displayFinancialStatus cancelledAt totalPriceSet{shopMoney{amount currencyCode}} ${amount('totalOutstandingSet')} ${TX_FIELDS}}`;
 const SCOPES='query GroupDeliveryDraftScopes{currentAppInstallation{accessScopes{handle}}}';
 const CREATE=`mutation GroupDeliveryDraftCreate($input:DraftOrderInput!){draftOrderCreate(input:$input){draftOrder{${DRAFT_FIELDS}} userErrors{field message}}}`;
 const READ=`query GroupDeliveryDraft($id:ID!){draftOrder(id:$id){${DRAFT_FIELDS}}}`;
 const FIND=`query GroupDeliveryDraftByReference($query:String!){draftOrders(first:2,query:$query){nodes{${DRAFT_FIELDS}}}}`;
 const DELETE='mutation GroupDeliveryDraftDelete($input:DraftOrderDeleteInput!){draftOrderDelete(input:$input){deletedId userErrors{field message}}}';
-const ORDERS='query GroupDeliveryDraftOrders($query:String!){orders(first:5,query:$query){nodes{id name test sourceName displayFinancialStatus cancelledAt tags totalPriceSet{shopMoney{amount currencyCode}}}}}';
+const ORDERS=`query GroupDeliveryDraftOrders($query:String!){orders(first:5,query:$query){nodes{id name test sourceName displayFinancialStatus cancelledAt tags totalPriceSet{shopMoney{amount currencyCode}} ${TX_FIELDS}}}}`;
 const ORDERS_READ=5;
 
 // An https link without embedded credentials (its path carries the secret, so it is never echoed or logged).
@@ -197,7 +218,7 @@ export class ShopifyDraftOrders implements DraftOrderGateway {
   if(node.order!==null&&node.order!==undefined){
    const o=node.order,ot=agorotOf(o.totalPriceSet?.shopMoney?.amount),out=agorotOf(o.totalOutstandingSet?.shopMoney?.amount);
    if(typeof o.id!=='string'||!ORDER_ID.test(o.id)||typeof o.name!=='string'||typeof o.displayFinancialStatus!=='string'||typeof o.test!=='boolean'||ot===null||out===null)throw bad();
-   order={id:o.id,name:o.name,financialStatus:o.displayFinancialStatus,cancelledAt:optionalTime(o.cancelledAt),totalAgorot:ot,outstandingAgorot:out,test:o.test};
+   order={id:o.id,name:o.name,financialStatus:o.displayFinancialStatus,cancelledAt:optionalTime(o.cancelledAt),totalAgorot:ot,outstandingAgorot:out,test:o.test,...paymentEvidence(o.transactions)};
   }
   // A COMPLETED draft always has its order; anything else is a response we do not understand.
   if((node.status==='COMPLETED')!==(order!==null))throw bad();
@@ -286,7 +307,7 @@ export class ShopifyDraftOrders implements DraftOrderGateway {
    if(typeof n.id!=='string'||!ORDER_ID.test(n.id)||typeof n.name!=='string'||typeof n.displayFinancialStatus!=='string'||typeof n.test!=='boolean'||total===null
     ||(n.cancelledAt!==null&&typeof n.cancelledAt!=='string')||(n.sourceName!==null&&n.sourceName!==undefined&&typeof n.sourceName!=='string'))
     throw new ShopifyDraftOrderError('INVALID_RESPONSE','orders');
-   return {id:n.id,name:n.name,financialStatus:n.displayFinancialStatus,cancelledAt:n.cancelledAt,totalAgorot:total,test:n.test,sourceName:n.sourceName??null};
+   return {id:n.id,name:n.name,financialStatus:n.displayFinancialStatus,cancelledAt:n.cancelledAt,totalAgorot:total,test:n.test,sourceName:n.sourceName??null,...paymentEvidence(n.transactions)};
   });
  }
 }

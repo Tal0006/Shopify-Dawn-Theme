@@ -30,7 +30,8 @@ const rows=async(db:PGlite,sql:string,v:any[]=[])=>(await db.query(sql,v)).rows 
 // Every existing column of every existing row, as text (the columns 018 adds are left out).
 const fingerprint=async(db:PGlite)=>({
  members:(await rows(db,"SELECT md5(string_agg((to_jsonb(m)-'order_state'-'locked_at'-'locked_reason')::text,',' ORDER BY id)) AS h FROM group_members m"))[0].h,
- groups:(await rows(db,"SELECT md5(string_agg(to_jsonb(g)::text,',' ORDER BY id)) AS h FROM delivery_groups g"))[0].h,
+ // Later additive columns (031: invoice_shipping_*) are left out; their own migration test checks them.
+ groups:(await rows(db,"SELECT md5(string_agg((to_jsonb(g)-'invoice_shipping_agorot'-'invoice_shipping_set_at'-'invoice_shipping_set_by')::text,',' ORDER BY id)) AS h FROM delivery_groups g"))[0].h,
  tokens:(await rows(db,"SELECT md5(string_agg(to_jsonb(t)::text,',' ORDER BY id)) AS h FROM member_tokens t"))[0].h,
  reconfirmations:(await rows(db,"SELECT md5(string_agg(to_jsonb(r)::text,',' ORDER BY id)) AS h FROM member_reconfirmations r"))[0].h});
 

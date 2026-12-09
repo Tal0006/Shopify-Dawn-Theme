@@ -10,10 +10,13 @@ import {config} from '../src/config.js';
 import {migrate,type Database,type Connection} from '../src/db.js';
 import type {HealthOptions} from '../src/system.js';
 import type {EmailProvider} from '../src/email.js';
+import type {DraftInvoicesConfig} from '../src/draft-invoices.js';
+import type {DraftOrderGateway} from '../src/shopify-draft-orders.js';
 export const AREA={beerSheva:'6f1a2c00-0001-4a00-8000-0000000000a1',ashdod:'6f1a2c00-0002-4a00-8000-0000000000a2',ashkelon:'6f1a2c00-0003-4a00-8000-0000000000a3',sderot:'6f1a2c00-0007-4a00-8000-0000000000a7'};
 // options: OPS_* settings, the email provider and cancellation log seams, a handler for outbound requests outside the local service (default: refused, so no test
 // ever reaches the internet), health-check timings and the finance clock (now). faults.selectOne simulates the ops database check failing.
-export async function adminFixture(options:{env?:Record<string,string>;external?:(url:string,init?:RequestInit)=>Promise<Response>;health?:Partial<HealthOptions>;now?:()=>Date;email?:EmailProvider|null;cancellationLog?:(line:string)=>void}={}){
+export async function adminFixture(options:{env?:Record<string,string>;external?:(url:string,init?:RequestInit)=>Promise<Response>;health?:Partial<HealthOptions>;now?:()=>Date;email?:EmailProvider|null;cancellationLog?:(line:string)=>void;
+ draftInvoices?:{config?:DraftInvoicesConfig;gateway?:DraftOrderGateway|null;now?:()=>Date;log?:(line:string)=>void}}={}){
  const dir=await tempDir('fankee-admin-db-');
  const engine=new PGlite(dir);
  let tail=Promise.resolve();
@@ -34,7 +37,7 @@ export async function adminFixture(options:{env?:Record<string,string>;external?
  });
  await migrate(db);
  const areas=new Areas(db,cfg),groups=new Groups(db,cfg,validator,areas),outbound:{url:string;method:string}[]=[];
- const app=createApp(db,cfg,validator,{health:options.health,now:options.now,email:options.email,cancellationLog:options.cancellationLog,fetch:async(url,init)=>{
+ const app=createApp(db,cfg,validator,{draftInvoices:options.draftInvoices??{config:{state:'DISABLED',problems:[],payHours:48,reserveHours:2,acceptTestOrders:false,sweepMinutes:10},gateway:null},health:options.health,now:options.now,email:options.email,cancellationLog:options.cancellationLog,fetch:async(url,init)=>{
   outbound.push({url,method:init?.method||'GET'});
   if(url.startsWith(cfg.origin+'/'))return fetch(url,init);
   if(options.external)return options.external(url,init);
@@ -74,5 +77,5 @@ export async function adminFixture(options:{env?:Record<string,string>;external?
   await new Promise<void>(r=>server.close(()=>r()));await engine.close();
   await removeTempDir(dir);
  };
- return {db,cfg,groups,shopify,seed,login,close,person,faults,outbound};
+ return {db,cfg,groups,shopify,seed,login,close,person,faults,outbound,app};
 }

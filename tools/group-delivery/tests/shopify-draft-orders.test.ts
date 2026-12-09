@@ -2,7 +2,7 @@
 // no database, no customer data. Every id, amount and link below is synthetic.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {ShopifyDraftOrders,ShopifyDraftOrderError,draftReferenceTag,type DraftInvoiceInput} from '../src/shopify-draft-orders.js';
+import {ShopifyDraftOrders,ShopifyDraftOrderError,draftReferenceTag,paymentEvidence,TX_READ,type DraftInvoiceInput} from '../src/shopify-draft-orders.js';
 
 const NOW=Date.parse('2026-12-09T10:00:00Z');
 const GROUP='11111111-2222-4333-8444-555555555555';
@@ -19,7 +19,9 @@ const draftNode=(over:any={})=>({id:DRAFT,name:'#D17',status:'OPEN',ready:true,i
  lineItems:{nodes:[{quantity:2,variant:{id:'gid://shopify/ProductVariant/11'},originalUnitPriceSet:{shopMoney:{amount:'10.00'}}},
   {quantity:1,variant:{id:'gid://shopify/ProductVariant/12'},originalUnitPriceSet:{shopMoney:{amount:'118.00'}}}]},order:null,...over});
 const paidOrder={id:'gid://shopify/Order/5001',name:'#1050',test:false,displayFinancialStatus:'PAID',cancelledAt:null,
- totalPriceSet:{shopMoney:{amount:'153.00',currencyCode:'ILS'}},totalOutstandingSet:{shopMoney:{amount:'0.00'}}};
+ totalPriceSet:{shopMoney:{amount:'153.00',currencyCode:'ILS'}},totalOutstandingSet:{shopMoney:{amount:'0.00'}},
+ transactions:[{id:'gid://shopify/OrderTransaction/7001',kind:'SALE',status:'SUCCESS',gateway:'checkout-gateway',manualPaymentGateway:false,test:false,amountSet:{shopMoney:{amount:'153.00',currencyCode:'ILS'}}}]};
+const TX={id:'gid://shopify/OrderTransaction/7001',kind:'SALE',status:'SUCCESS',gateway:'checkout-gateway',manual:false,test:false,agorot:15300n,currency:'ILS'};
 const input=(over:Partial<DraftInvoiceInput>={}):DraftInvoiceInput=>({reference:REF,groupPublicId:GROUP,areaName:'אזור בדיקה',
  lines:[{variantId:'gid://shopify/ProductVariant/11',quantity:2},{variantId:'gid://shopify/ProductVariant/12',quantity:1}],
  shipping:{title:'משלוח קבוצתי',agorot:1500n},reserveInventoryUntil:new Date(NOW+24*3600_000),...over});
@@ -160,7 +162,8 @@ test('draft(): payment verification data; null when the draft no longer exists',
  ]});
  const paid=await f.client.draft(DRAFT);
  assert.equal(paid?.status,'COMPLETED');
- assert.deepEqual(paid?.order,{id:'gid://shopify/Order/5001',name:'#1050',financialStatus:'PAID',cancelledAt:null,totalAgorot:15300n,outstandingAgorot:0n,test:false});
+ assert.deepEqual(paid?.order,{id:'gid://shopify/Order/5001',name:'#1050',financialStatus:'PAID',cancelledAt:null,totalAgorot:15300n,outstandingAgorot:0n,test:false,
+  transactions:[TX],transactionsTruncated:false});
  assert.equal(await f.client.draft(DRAFT),null,'deleted draft');
  await assert.rejects(f.client.draft(DRAFT),kind('INVALID_RESPONSE',true),'another draft answered');
  assert.deepEqual((await f.client.draft(DRAFT))?.lines,[{variantId:null,quantity:1,unitAgorot:500n}],'a deleted variant stays visible as null');
@@ -203,14 +206,28 @@ test('deleteDraft: DELETED only with this deletedId; a refusal is reported, neve
 
 test('ordersByReference: orders carrying the reference tag (a payment around a deletion)',async()=>{
  const order={id:'gid://shopify/Order/5001',name:'#1050',test:false,sourceName:'shopify_draft_order',displayFinancialStatus:'PAID',cancelledAt:null,tags:['group-delivery',TAG],
-  totalPriceSet:{shopMoney:{amount:'153.00',currencyCode:'ILS'}}};
+  totalPriceSet:{shopMoney:{amount:'153.00',currencyCode:'ILS'}},transactions:paidOrder.transactions};
  const f=fakeShopify({GroupDeliveryDraftOrders:[
   ()=>ok({data:{orders:{nodes:[order,{...order,id:'gid://shopify/Order/5002',tags:[TAG+'0']}]}}}),
   ()=>ok({data:{orders:{nodes:Array(5).fill(order)}}}),
   ()=>ok({data:{orders:{nodes:[{...order,displayFinancialStatus:7}]}}}),
  ]});
- assert.deepEqual(await f.client.ordersByReference(REF),[{id:'gid://shopify/Order/5001',name:'#1050',financialStatus:'PAID',cancelledAt:null,totalAgorot:15300n,test:false,sourceName:'shopify_draft_order'}]);
+ assert.deepEqual(await f.client.ordersByReference(REF),[{id:'gid://shopify/Order/5001',name:'#1050',financialStatus:'PAID',cancelledAt:null,totalAgorot:15300n,test:false,sourceName:'shopify_draft_order',transactions:[TX],transactionsTruncated:false}]);
  assert.equal(f.sent[0].variables.query,'tag:'+TAG);
  await assert.rejects(f.client.ordersByReference(REF),kind('MULTIPLE_MATCHES',false),'too many to read: never truncated silently');
  await assert.rejects(f.client.ordersByReference(REF),kind('INVALID_RESPONSE',true));
+});
+
+test('paymentEvidence: OrderTransactions read exactly; anything unreadable is reported missing, never as paid',()=>{
+ const raw=paidOrder.transactions[0];
+ assert.deepEqual(paymentEvidence([raw]),{transactions:[TX],transactionsTruncated:false});
+ assert.deepEqual(paymentEvidence([{...raw,gateway:null,manualPaymentGateway:true}]).transactions,[{...TX,gateway:null,manual:true}],'manual payments are reported as such');
+ for(const missing of [undefined,null,{},'[]'])assert.deepEqual(paymentEvidence(missing),{transactions:null,transactionsTruncated:false},String(missing));
+ for(const bad of [{...raw,id:'7001'},{...raw,kind:3},{...raw,manualPaymentGateway:undefined},{...raw,test:'false'},{...raw,amountSet:{shopMoney:{amount:'-1.00',currencyCode:'ILS'}}},
+  {...raw,amountSet:{shopMoney:{amount:'1.005',currencyCode:'ILS'}}},{...raw,amountSet:null},{...raw,gateway:5}])
+  assert.equal(paymentEvidence([raw,bad]).transactions,null,JSON.stringify(bad));
+ assert.deepEqual(paymentEvidence([]),{transactions:[],transactionsTruncated:false});
+ const many=[...Array(TX_READ+1)].map((_,i)=>({...raw,id:'gid://shopify/OrderTransaction/'+(8000+i)}));
+ const read=paymentEvidence(many);
+ assert.equal(read.transactionsTruncated,true);assert.equal(read.transactions!.length,TX_READ);
 });

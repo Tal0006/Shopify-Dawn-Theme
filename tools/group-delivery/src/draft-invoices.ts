@@ -1,11 +1,12 @@
-// Shopify Draft Order invoices for approved groups (Step 3 of the Draft Orders integration: the service layer only; no
-// route, page, timer or theme change uses it yet). Storage: migrations/030_member_draft_orders.sql. Shopify boundary:
-// src/shopify-draft-orders.ts. Off unless DRAFT_INVOICES_ENABLED=true.
+// Shopify Draft Order invoices for approved groups. Storage: migrations/030_member_draft_orders.sql and 031 (the group's
+// shipping amount, Shopify webhook receipts). Shopify boundary: src/shopify-draft-orders.ts. Used by the owner pages
+// (src/invoices-page.ts), the member read, the Shopify webhook and a periodic sweep (src/server.ts).
+// Off unless DRAFT_INVOICES_ENABLED=true.
 //
 // Flow: after the owner approves a group (payment mode NONE), the owner issues one invoice per participating order.
 //  1. Claim (one transaction under the coordination lock): every eligibility rule is checked and a CREATING row with a
 //     fresh unique reference is written BEFORE Shopify is called. A second request finds the live row and sends nothing.
-//  2. draftOrderCreate with the order's variants and quantities (Shopify prices them now), one fixed custom shipping line
+//  2. draftOrderCreate with the order's variants and quantities (Shopify prices them now), the group's stored shipping line
 //     and the tag gd-draft-<reference>. A definitive refusal ends the row FAILED; an ambiguous answer leaves it CREATING
 //     and the draft is looked up by its exact tag (never created a second time).
 //  3. The created draft is checked against the order: Shopify's current product subtotal must equal the approved cart
@@ -16,14 +17,16 @@
 //     record is written and the order is LOCKED. A repeated or concurrent reconciliation changes nothing.
 //  5. pay_by is our payment deadline and is never extended here. Once it passes, the draft is deleted (DELETING, then
 //     DELETED). reserve_until (Shopify's reserveInventoryUntil) only holds stock: its expiry never closes or hides an
-//     invoice. A payment found while deleting is recorded, never ignored.
+//     invoice. A payment found while deleting is recorded, never ignored. A new deadline means cancel, then issue again.
+//  6. The shipping amount is the group's (delivery_groups.invoice_shipping_agorot, set by the owner); a request never
+//     chooses it. Webhooks only name an invoice to check again (nudge); nothing is recorded from a webhook body.
 // Never logged, audited or put into an error: the invoice URL, contact details or cart contents.
 import {randomBytes,randomUUID} from 'node:crypto';
 import type {Database,Queryable} from './db.js';
 import {ApiError,publicId} from './domain.js';
 import {ACTIVE_MEMBER_STATUS,type Groups} from './groups.js';
 import {auditStrict,type AuditAction} from './audit.js';
-import {draftReferenceTag,ShopifyDraftOrderError,type DraftOrderGateway,type DraftSnapshot} from './shopify-draft-orders.js';
+import {draftReferenceTag,ShopifyDraftOrderError,type DraftOrderGateway,type DraftSnapshot,type PaymentEvidence} from './shopify-draft-orders.js';
 
 export interface DraftInvoicesConfig {
  state:'DISABLED'|'ENABLED'|'MISCONFIGURED';
@@ -34,8 +37,13 @@ export interface DraftInvoicesConfig {
  reserveHours:number;
  /** Development stores only: accept Shopify test orders as payment. Always false in production. */
  acceptTestOrders:boolean;
- /** Present only when state is ENABLED. */
+ /** Present whenever the Shopify credentials are valid (also with the flag off, so existing invoices keep being reconciled). */
  shopify?:{clientId:string;clientSecret:string;version:string};
+ /** Periodic reconciliation (sweep) interval in minutes. */
+ sweepMinutes:number;
+ /** Exact Shopify OrderTransaction.gateway values accepted as a real checkout payment (DRAFT_INVOICE_PAYMENT_GATEWAYS).
+  * Empty: no payment is recorded automatically; every paid invoice waits for the owner (REVIEW PAYMENT_GATEWAY_UNVERIFIED). */
+ paymentGateways:string[];
 }
 export function draftInvoicesConfig(env:NodeJS.ProcessEnv,production:boolean):DraftInvoicesConfig{
  const flag=env.DRAFT_INVOICES_ENABLED?.trim().toLowerCase(),problems:string[]=[];
@@ -44,22 +52,27 @@ export function draftInvoicesConfig(env:NodeJS.ProcessEnv,production:boolean):Dr
   if(Number.isInteger(value)&&value>=min&&value<=max)return value;
   problems.push(key+' must be an integer between '+min+' and '+max+'.');return fallback;
  };
- const payHours=hours('DRAFT_INVOICE_PAY_HOURS',48,1,336),reserveHours=hours('DRAFT_INVOICE_RESERVE_HOURS',2,1,48);
+ const payHours=hours('DRAFT_INVOICE_PAY_HOURS',48,1,336),reserveHours=hours('DRAFT_INVOICE_RESERVE_HOURS',2,1,48),sweepMinutes=hours('DRAFT_INVOICE_SWEEP_MINUTES',10,2,120);
  const testText=env.DRAFT_INVOICE_ACCEPT_TEST_ORDERS?.trim().toLowerCase();
  if(testText&&!['true','false'].includes(testText))problems.push('DRAFT_INVOICE_ACCEPT_TEST_ORDERS must be true or false.');
  if(testText==='true'&&production)problems.push('DRAFT_INVOICE_ACCEPT_TEST_ORDERS cannot be true in production.');
  const acceptTestOrders=testText==='true'&&!production;
- const base={payHours,reserveHours,acceptTestOrders};
- if(!flag||['false','0','off','no'].includes(flag))return {state:'DISABLED',problems:[],...base,acceptTestOrders:false};
- if(!['true','1','on','yes'].includes(flag))return {state:'MISCONFIGURED',problems:['DRAFT_INVOICES_ENABLED must be true or false.'],...base};
+ const gatewayText=env.DRAFT_INVOICE_PAYMENT_GATEWAYS?.trim()||'',paymentGateways=gatewayText?[...new Set(gatewayText.split(',').map(g=>g.trim()).filter(Boolean))]:[];
+ if(paymentGateways.some(g=>!/^[A-Za-z0-9 _.()-]{1,60}$/.test(g))||paymentGateways.length>10)problems.push('DRAFT_INVOICE_PAYMENT_GATEWAYS must list up to 10 exact gateway names (letters, digits, space . _ - ( )).');
+ const base={payHours,reserveHours,acceptTestOrders,sweepMinutes,paymentGateways};
  // Same Dev Dashboard app credentials as Shopify orders (client credentials grant); the app also needs write_draft_orders,
  // which the client checks before every mutation (fails closed).
  const clientId=env.SHOPIFY_CLIENT_ID?.trim()||'',clientSecret=env.SHOPIFY_CLIENT_SECRET?.trim()||'',version=env.SHOPIFY_ADMIN_API_VERSION?.trim()||'2026-10';
- if(!/^[A-Za-z0-9_-]{8,100}$/.test(clientId))problems.push('SHOPIFY_CLIENT_ID is missing or invalid.');
- if(clientSecret.length<16||clientSecret.length>200||/\s/.test(clientSecret))problems.push('SHOPIFY_CLIENT_SECRET is missing or invalid.');
- if(!/^20\d\d-(01|04|07|10)$/.test(version))problems.push('SHOPIFY_ADMIN_API_VERSION is invalid.');
- if(problems.length)return {state:'MISCONFIGURED',problems,...base};
- return {state:'ENABLED',problems:[],...base,shopify:{clientId,clientSecret,version}};
+ const credentialProblems:string[]=[];
+ if(!/^[A-Za-z0-9_-]{8,100}$/.test(clientId))credentialProblems.push('SHOPIFY_CLIENT_ID is missing or invalid.');
+ if(clientSecret.length<16||clientSecret.length>200||/\s/.test(clientSecret))credentialProblems.push('SHOPIFY_CLIENT_SECRET is missing or invalid.');
+ if(!/^20\d\d-(01|04|07|10)$/.test(version))credentialProblems.push('SHOPIFY_ADMIN_API_VERSION is invalid.');
+ const shopify=credentialProblems.length?undefined:{clientId,clientSecret,version};
+ if(!flag||['false','0','off','no'].includes(flag))return {state:'DISABLED',problems:[],...base,acceptTestOrders:false,shopify};
+ if(!['true','1','on','yes'].includes(flag))return {state:'MISCONFIGURED',problems:['DRAFT_INVOICES_ENABLED must be true or false.'],...base,shopify};
+ problems.push(...credentialProblems);
+ if(problems.length)return {state:'MISCONFIGURED',problems,...base,shopify};
+ return {state:'ENABLED',problems:[],...base,shopify};
 }
 
 export const SHIPPING_TITLE='משלוח קבוצתי';
@@ -75,7 +88,11 @@ export type InvoiceStatus='CREATING'|'OPEN'|'PAID'|'DELETING'|'DELETED'|'FAILED'
 export type InvoiceResult={invoiceId:string;memberId:string;status:InvoiceStatus;reviewCode:string|null;closeReason:string|null;created:boolean};
 type Row={id:string;member_id:string;group_id:string;reference:string;status:InvoiceStatus;draft_order_id:string|null;amount_agorot:string;shipping_agorot:string;
  cart_fingerprint:string;pay_by:Date;reserve_until:Date;shopify_order_id:string|null;created_at:Date;updated_at:Date;review_code:string|null;close_reason:string|null;group_public_id:string};
-type Paid={id:string;name:string;financialStatus:string;cancelledAt:string|null;totalAgorot:bigint;outstandingAgorot:bigint|null;test:boolean};
+type Paid={id:string;name:string;financialStatus:string;cancelledAt:string|null;totalAgorot:bigint;outstandingAgorot:bigint|null;test:boolean}&PaymentEvidence;
+// Money that came in (Admin GraphQL OrderTransactionKind SALE / CAPTURE) and money that went back (REFUND / CHANGE).
+const MONEY_IN=new Set(['SALE','CAPTURE']),MONEY_BACK=new Set(['REFUND','CHANGE']);
+const KINDS=new Set(['AUTHORIZATION','CAPTURE','CHANGE','EMV_AUTHORIZATION','REFUND','SALE','SUGGESTED_REFUND','VOID']);
+const STATUSES=new Set(['AWAITING_RESPONSE','ERROR','FAILURE','PENDING','SUCCESS','UNKNOWN']);
 // Israel's calendar date of a moment (member_payment_records.received_on is a date).
 const israelDay=(at:Date)=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jerusalem',year:'numeric',month:'2-digit',day:'2-digit'}).format(at);
 const result=(row:Pick<Row,'id'|'member_id'|'status'|'review_code'|'close_reason'>,created=false):InvoiceResult=>
@@ -125,8 +142,8 @@ export class DraftInvoices {
 
  // ---------- Owner: issue ----------
  private options(body:any){
-  const shipping=body?.shippingAgorot;
-  if(!Number.isSafeInteger(shipping)||shipping<0||shipping>MAX_SHIPPING_AGOROT)throw new ApiError(400,'INVALID_INVOICE_REQUEST','דמי המשלוח אינם תקינים.');
+  // The shipping amount is the group's stored one; a request that tries to name it is refused, never silently used.
+  if(body&&typeof body==='object'&&'shippingAgorot' in body)throw new ApiError(400,'INVALID_INVOICE_REQUEST','דמי המשלוח נקבעים בהגדרות הקבוצה בלבד.');
   const now=this.now().getTime();
   let payBy=now+this.cfg.payHours*HOUR;
   if(body?.payBy!==undefined&&body?.payBy!==null){
@@ -136,7 +153,7 @@ export class DraftInvoices {
   }
   // The stock hold never outlasts the payment deadline (migration 030 enforces it too).
   const reserveUntil=Math.min(payBy,now+this.cfg.reserveHours*HOUR);
-  return {shipping:BigInt(shipping),payBy:new Date(payBy),reserveUntil:new Date(reserveUntil)};
+  return {payBy:new Date(payBy),reserveUntil:new Date(reserveUntil)};
  }
  // Every rule that decides whether an order may get an invoice now; must run inside groups.locked() with the member row
  // locked. Returns the order's live invoice when it already has one (the claim is then a no-op).
@@ -169,17 +186,18 @@ export class DraftInvoices {
    const group=(await db.query('SELECT * FROM delivery_groups WHERE public_id=$1',[target])).rows[0];
    if(!group)throw new ApiError(404,'GROUP_NOT_FOUND','הקבוצה לא נמצאה.');
    const {member,live}=await this.eligible(db,group,memberId);
-   if(live){
-    if(BigInt(live.shipping_agorot)!==options.shipping)throw new ApiError(409,'SHIPPING_DIFFERS','דמי המשלוח חייבים להיות זהים לחשבוניות האחרות בקבוצה.');
-    return {row:live,created:false,lines:[],areaName:''};
-   }
-   // One shipping amount per group: every invoice that exists or may still be paid uses the same one.
-   const other=(await db.query("SELECT DISTINCT shipping_agorot FROM member_draft_orders WHERE group_id=$1 AND status<>'FAILED'",[group.id])).rows;
-   if(other.some((r:any)=>BigInt(r.shipping_agorot)!==options.shipping))throw new ApiError(409,'SHIPPING_DIFFERS','דמי המשלוח חייבים להיות זהים לחשבוניות האחרות בקבוצה.');
+   // An order's live invoice is returned as it is: its deadline and amount are never changed by a second request.
+   if(live)return {row:live,created:false,lines:[],areaName:''};
+   if(group.invoice_shipping_agorot===null)throw new ApiError(409,'SHIPPING_NOT_SET','יש לקבוע קודם את דמי המשלוח של הקבוצה.');
+   const shipping=BigInt(group.invoice_shipping_agorot);
+   // One shipping amount per group: every invoice that exists or may still be paid uses the same one (031 also refuses
+   // to change the group's amount while such invoices exist, and to insert an invoice with any other amount).
+   const other=(await db.query("SELECT DISTINCT shipping_agorot FROM member_draft_orders WHERE group_id=$1 AND status IN ('CREATING','OPEN','DELETING','REVIEW','PAID')",[group.id])).rows;
+   if(other.some((r:any)=>BigInt(r.shipping_agorot)!==shipping))throw new ApiError(409,'SHIPPING_DIFFERS','דמי המשלוח חייבים להיות זהים לחשבוניות האחרות בקבוצה.');
    const at=this.now(),id=randomUUID(),products=BigInt(member.pledged_total_agorot);
    if(options.payBy.getTime()<=at.getTime()||options.reserveUntil.getTime()<=at.getTime())throw new ApiError(400,'INVALID_INVOICE_REQUEST','מועד התשלום עבר.');
    const row=(await db.query(`INSERT INTO member_draft_orders(id,member_id,group_id,reference,status,amount_agorot,shipping_agorot,cart_fingerprint,pay_by,reserve_until,created_by,created_at,updated_at)
-    VALUES($1,$2,$3,$4,'CREATING',$5,$6,$7,$8,$9,$10,$11,$11) RETURNING *`,[id,member.id,group.id,this.reference(),(products+options.shipping).toString(),options.shipping.toString(),member.fingerprint,
+    VALUES($1,$2,$3,$4,'CREATING',$5,$6,$7,$8,$9,$10,$11,$11) RETURNING *`,[id,member.id,group.id,this.reference(),(products+shipping).toString(),shipping.toString(),member.fingerprint,
     options.payBy,options.reserveUntil,actor,at])).rows[0];
    const full={...row,group_public_id:group.public_id} as Row;
    await this.audit(db,full,'member.invoice_create',actor,{next:'CREATING',amount:Number(row.amount_agorot)});
@@ -289,7 +307,7 @@ export class DraftInvoices {
   if(draft===null)return this.missing(row);
   if(draft.status==='COMPLETED'&&draft.order)
    return this.settlePayment(row.id,{id:draft.order.id,name:draft.order.name,financialStatus:draft.order.financialStatus,cancelledAt:draft.order.cancelledAt,
-    totalAgorot:draft.order.totalAgorot,outstandingAgorot:draft.order.outstandingAgorot,test:draft.order.test});
+    totalAgorot:draft.order.totalAgorot,outstandingAgorot:draft.order.outstandingAgorot,test:draft.order.test,transactions:draft.order.transactions,transactionsTruncated:draft.order.transactionsTruncated});
   // The draft exists and is unpaid. Only pay_by closes it (reserve_until never does); the deadline is never moved here.
   if(row.status==='OPEN'&&this.now().getTime()>=new Date(row.pay_by).getTime())return this.close(row,'PAY_BY_PASSED',SYSTEM_ACTOR);
   if(row.status==='DELETING')return this.attemptDelete(row);
@@ -323,6 +341,26 @@ export class DraftInvoices {
   if(order.cancelledAt!==null)return 'ORDER_CANCELLED';
   if(order.financialStatus!=='PAID'||(order.outstandingAgorot!==null&&order.outstandingAgorot!==0n))return 'ORDER_NOT_PAID';
   if(order.totalAgorot!==BigInt(row.amount_agorot))return 'PAID_TOTAL_MISMATCH';
+  return this.paymentSource(row,order);
+ }
+ // The order's own transactions must show that the invoice total was received through an accepted checkout gateway.
+ // Anything else (marked as paid by hand, an unlisted gateway, missing or unreadable data, duplicates, refunds) waits for
+ // the owner; "PAID" on the order alone is never enough.
+ private paymentSource(row:Row,order:Paid):string|null{
+  const list=order.transactions;
+  if(list===null||order.transactionsTruncated)return 'PAYMENT_UNVERIFIED';
+  if(new Set(list.map(t=>t.id)).size!==list.length)return 'PAYMENT_UNVERIFIED';
+  if(list.some(t=>!KINDS.has(t.kind)||!STATUSES.has(t.status)))return 'PAYMENT_UNVERIFIED';
+  const succeeded=list.filter(t=>t.status==='SUCCESS'),received=succeeded.filter(t=>MONEY_IN.has(t.kind));
+  if(list.some(t=>MONEY_IN.has(t.kind)&&t.manual))return 'MANUAL_PAYMENT';
+  if(!received.length)return 'PAYMENT_UNVERIFIED';
+  if(received.some(t=>t.currency!=='ILS'))return 'PAYMENT_UNVERIFIED';
+  if(received.some(t=>t.test)&&!this.cfg.acceptTestOrders)return 'TEST_ORDER';
+  if(received.some(t=>t.gateway===null||!this.cfg.paymentGateways.includes(t.gateway)))return 'PAYMENT_GATEWAY_UNVERIFIED';
+  if(succeeded.some(t=>MONEY_BACK.has(t.kind)))return 'PAYMENT_ADJUSTED';
+  const total=received.reduce((s,t)=>s+t.agorot,0n),expected=BigInt(row.amount_agorot);
+  if(total>expected)return 'DUPLICATE_TRANSACTION';
+  if(total<expected)return 'PAYMENT_UNVERIFIED';
   return null;
  }
  // Records a verified payment: invoice PAID, one SHOPIFY_CHECKOUT payment record, order LOCKED; one transaction, under
@@ -373,7 +411,7 @@ export class DraftInvoices {
   const deleting=await this.groups.locked(async db=>{
    const current=(await this.row(db,row.id,true))!;
    if(current.status!=='OPEN'&&current.status!=='REVIEW')return current;
-   if(!current.draft_order_id)return current;
+   if(!current.draft_order_id||current.shopify_order_id)return current;
    return this.move(db,current,'DELETING',{invoice_url:null,review_code:null},actor,'member.invoice_delete',reason);
   });
   return deleting.status==='DELETING'?this.attemptDelete(deleting):deleting;
@@ -389,7 +427,7 @@ export class DraftInvoices {
   catch{this.note(row,'read after delete unavailable');return row;}
   if(draft===null)return this.missing(row);
   if(draft.status==='COMPLETED'&&draft.order)return this.settlePayment(row.id,{id:draft.order.id,name:draft.order.name,financialStatus:draft.order.financialStatus,
-   cancelledAt:draft.order.cancelledAt,totalAgorot:draft.order.totalAgorot,outstandingAgorot:draft.order.outstandingAgorot,test:draft.order.test});
+   cancelledAt:draft.order.cancelledAt,totalAgorot:draft.order.totalAgorot,outstandingAgorot:draft.order.outstandingAgorot,test:draft.order.test,transactions:draft.order.transactions,transactionsTruncated:draft.order.transactionsTruncated});
   this.note(row,'delete '+(outcome?.state==='REFUSED'?'refused '+outcome.code:'not confirmed'));
   return row;
  }
@@ -402,6 +440,8 @@ export class DraftInvoices {
   if(!row)throw new ApiError(404,'INVOICE_NOT_FOUND','החשבונית לא נמצאה.');
   row=await this.advance(row);
   if(row.status==='CREATING')throw new ApiError(409,'INVOICE_PENDING','יצירת החשבונית עוד לא אושרה ב־Shopify. נסו שוב בעוד כמה דקות.');
+  // A Shopify order is attached (money may be real): never deleted or closed as unpaid here; the owner resolves it in Shopify.
+  if(row.status==='REVIEW'&&row.shopify_order_id)throw new ApiError(409,'INVOICE_HAS_PAYMENT','לחשבונית משויכת הזמנה ב־Shopify. אין לבטל אותה כאן.');
   if(row.status==='REVIEW'&&!row.draft_order_id){
    // Never confirmed: one more exact lookup; with no draft it ends FAILED, otherwise its draft is deleted below.
    let draft:DraftSnapshot|null;
@@ -433,16 +473,33 @@ export class DraftInvoices {
  }
 
  // ---------- Reads ----------
- // The invoice URL is shown only while the invoice is OPEN and before pay_by (a bearer link to pay).
- private payable(row:any){return row.status==='OPEN'&&row.invoice_url&&this.now().getTime()<new Date(row.pay_by).getTime()?row.invoice_url as string:null;}
- /** The authenticated customer's invoice for their order (latest), or null. No ids, contact details or draft data. */
+ // Joined into every read that may show a URL: the order and group as they are now.
+ private static READ=`SELECT d.*,m.status AS member_status,m.order_state,md5(m.cart_snapshot::text) AS member_fingerprint,g.status AS group_status,
+  g.operational_status,g.payment_mode FROM member_draft_orders d JOIN group_members m ON m.id=d.member_id JOIN delivery_groups g ON g.id=d.group_id`;
+ // The invoice URL (a bearer link to pay) is shown only while the invoice is OPEN, before pay_by, and the order is still
+ // exactly the one it was issued for (active, open, same cart, approved group not completed, no card payments).
+ private payable(row:any){
+  return row.status==='OPEN'&&row.invoice_url&&this.now().getTime()<new Date(row.pay_by).getTime()&&row.member_status===ACTIVE_MEMBER_STATUS&&row.order_state==='OPEN'
+   &&row.member_fingerprint===row.cart_fingerprint&&row.group_status==='APPROVED'&&row.operational_status!=='COMPLETED'&&row.payment_mode==='NONE'?row.invoice_url as string:null;
+ }
+ // What the customer is told; never the review reason, ids or Shopify data. REVIEW is never presented as unpaid.
+ private customerStatus(row:any,url:string|null){
+  if(row.status==='PAID')return 'PAID';
+  if(url)return 'OPEN';
+  if(row.status==='CREATING')return 'PENDING';
+  if(row.status==='REVIEW')return 'REVIEW';
+  const passed=this.now().getTime()>=new Date(row.pay_by).getTime();
+  if(row.status==='OPEN')return passed?'EXPIRED':'ON_HOLD';
+  if(row.status==='DELETED')return row.close_reason==='PAY_BY_PASSED'?'EXPIRED':'CANCELLED';
+  return passed?'EXPIRED':'CANCELLED';
+ }
+ /** The authenticated customer's invoice for their order (latest that is not FAILED), or null. No ids, contact details or draft data. */
  async memberInvoice(groupId:string,token:string){
   const proof=await this.groups.member(groupId,token);
   if(!this.enabled)return {invoice:null};
-  const row=(await this.db.query("SELECT * FROM member_draft_orders WHERE member_id=$1 AND status IN ('OPEN','PAID','DELETING','DELETED','REVIEW') ORDER BY created_at DESC LIMIT 1",[proof.id])).rows[0];
+  const row=(await this.db.query(DraftInvoices.READ+" WHERE d.member_id=$1 AND d.status<>'FAILED' ORDER BY d.created_at DESC LIMIT 1",[proof.id])).rows[0];
   if(!row)return {invoice:null};
-  const url=this.payable(row);
-  const status=row.status==='PAID'?'PAID':url?'OPEN':row.status==='OPEN'||row.status==='REVIEW'?'PENDING':'CLOSED';
+  const url=this.payable(row),status=this.customerStatus(row,url);
   return {invoice:{status,amountAgorot:Number(row.amount_agorot),shippingAgorot:Number(row.shipping_agorot),payBy:new Date(row.pay_by).toISOString(),
    ...(url?{invoiceUrl:url}:{}),...(row.status==='PAID'?{paidAt:new Date(row.paid_at).toISOString()}:{})}};
  }
@@ -450,8 +507,8 @@ export class DraftInvoices {
  async groupInvoices(groupId:string){
   const group=(await this.db.query('SELECT id FROM delivery_groups WHERE public_id=$1',[publicId(groupId)])).rows[0];
   if(!group)throw new ApiError(404,'GROUP_NOT_FOUND','הקבוצה לא נמצאה.');
-  const rows=(await this.db.query('SELECT * FROM member_draft_orders WHERE group_id=$1 ORDER BY member_id,created_at DESC',[group.id])).rows;
-  return {enabled:this.enabled,invoices:rows.map((r:any)=>({invoiceId:r.id,memberId:r.member_id,status:r.status as InvoiceStatus,reviewCode:r.review_code,closeReason:r.close_reason,
+  const rows=(await this.db.query(DraftInvoices.READ+' WHERE d.group_id=$1 ORDER BY d.member_id,d.created_at DESC',[group.id])).rows;
+  return {enabled:this.enabled,reconciling:this.gateway!==null,shipping:await this.shipping(groupId),invoices:rows.map((r:any)=>({invoiceId:r.id,memberId:r.member_id,status:r.status as InvoiceStatus,reviewCode:r.review_code,closeReason:r.close_reason,
    amountAgorot:Number(r.amount_agorot),shippingAgorot:Number(r.shipping_agorot),payBy:new Date(r.pay_by).toISOString(),reserveUntil:new Date(r.reserve_until).toISOString(),
    createdAt:new Date(r.created_at).toISOString(),paidAt:r.paid_at?new Date(r.paid_at).toISOString():null,shopifyOrderId:r.shopify_order_id,
    ...(this.payable(r)?{invoiceUrl:this.payable(r)}:{})}))};
@@ -466,8 +523,69 @@ export class DraftInvoices {
   const results:(InvoiceResult|{memberId:string;error:string})[]=[];
   for(const m of members){
    try{results.push(await this.issue(groupId,m.id,body,actor));}
-   catch(error){if(!(error instanceof ApiError)||error.code==='INVOICES_DISABLED'||error.code==='SHIPPING_DIFFERS'||error.code==='INVALID_INVOICE_REQUEST')throw error;results.push({memberId:m.id,error:error.code});}
+   catch(error){if(!(error instanceof ApiError)||['INVOICES_DISABLED','SHIPPING_DIFFERS','SHIPPING_NOT_SET','INVALID_INVOICE_REQUEST'].includes(error.code))throw error;results.push({memberId:m.id,error:error.code});}
   }
   return {results};
+ }
+ // ---------- Owner actions scoped to one group (an invoice id of another group is not found) ----------
+ private async inGroup(groupId:string,invoiceId:string){
+  if(typeof invoiceId!=='string'||!UUID.test(invoiceId))throw new ApiError(404,'INVOICE_NOT_FOUND','החשבונית לא נמצאה.');
+  const ok=(await this.db.query('SELECT 1 FROM member_draft_orders d JOIN delivery_groups g ON g.id=d.group_id WHERE d.id=$1 AND g.public_id=$2',[invoiceId,publicId(groupId)])).rows.length>0;
+  if(!ok)throw new ApiError(404,'INVOICE_NOT_FOUND','החשבונית לא נמצאה.');
+ }
+ /** Owner: a manual status check (a fresh Shopify read; the same reconciliation as the sweep and webhooks). */
+ async resolveInGroup(groupId:string,invoiceId:string){await this.inGroup(groupId,invoiceId);return this.resolve(invoiceId);}
+ async cancelInGroup(groupId:string,invoiceId:string,body:any,actor:string){await this.inGroup(groupId,invoiceId);return this.cancel(invoiceId,body,actor);}
+
+ // ---------- Owner: the group's shipping amount ----------
+ /** The group's stored invoice shipping amount and whether it can still change. */
+ async shipping(groupId:string){
+  const g=(await this.db.query(`SELECT g.invoice_shipping_agorot,g.invoice_shipping_set_at,EXISTS(SELECT 1 FROM member_draft_orders d WHERE d.group_id=g.id
+   AND d.status IN ('CREATING','OPEN','DELETING','REVIEW','PAID')) AS frozen FROM delivery_groups g WHERE g.public_id=$1`,[publicId(groupId)])).rows[0];
+  if(!g)throw new ApiError(404,'GROUP_NOT_FOUND','הקבוצה לא נמצאה.');
+  return {agorot:g.invoice_shipping_agorot===null?null:Number(g.invoice_shipping_agorot),setAt:g.invoice_shipping_set_at?new Date(g.invoice_shipping_set_at).toISOString():null,frozen:g.frozen===true};
+ }
+ /** Owner: sets the group's shipping amount. Refused once an invoice of the group exists in Shopify or was paid. */
+ async setShipping(groupId:string,body:any,actor:string){
+  this.requireEnabled();
+  const agorot=body?.shippingAgorot;
+  if(!Number.isSafeInteger(agorot)||agorot<0||agorot>MAX_SHIPPING_AGOROT)throw new ApiError(400,'INVALID_INVOICE_REQUEST','דמי המשלוח אינם תקינים.');
+  const target=publicId(groupId);
+  return this.groups.locked(async db=>{
+   const g=(await db.query('SELECT * FROM delivery_groups WHERE public_id=$1 FOR UPDATE',[target])).rows[0];
+   if(!g)throw new ApiError(404,'GROUP_NOT_FOUND','הקבוצה לא נמצאה.');
+   if(g.payment_mode!=='NONE'||g.operational_status==='COMPLETED')throw new ApiError(409,'INVOICE_NOT_ALLOWED','לא ניתן לקבוע דמי משלוח לקבוצה הזו.');
+   if(g.invoice_shipping_agorot!==null&&Number(g.invoice_shipping_agorot)===agorot)return {shippingAgorot:agorot,changed:false};
+   if((await db.query("SELECT 1 FROM member_draft_orders WHERE group_id=$1 AND status IN ('CREATING','OPEN','DELETING','REVIEW','PAID') LIMIT 1",[g.id])).rows.length)
+    throw new ApiError(409,'SHIPPING_LOCKED','לקבוצה כבר יש חשבוניות. לא ניתן לשנות את דמי המשלוח.');
+   await db.query('UPDATE delivery_groups SET invoice_shipping_agorot=$2,invoice_shipping_set_at=$3,invoice_shipping_set_by=$4 WHERE id=$1',[g.id,agorot,this.now(),actor.slice(0,40)]);
+   await auditStrict(db,{action:'group.invoice_shipping',actor,target,result:'OK',amountAgorot:agorot,detail:g.invoice_shipping_agorot===null?'SET':'CHANGED'});
+   return {shippingAgorot:agorot,changed:true};
+  });
+ }
+
+ // ---------- Webhooks ----------
+ /** A verified Shopify webhook only names what to check again; the result always comes from a fresh Shopify read. */
+ /** The live invoices a webhook hint names (at most 2); empty when it names none of ours. */
+ async matching(hint:{draftOrderId?:string|null;reference?:string|null}):Promise<string[]>{
+  const draft=typeof hint.draftOrderId==='string'&&/^gid:\/\/shopify\/DraftOrder\/[1-9]\d{0,19}$/.test(hint.draftOrderId)?hint.draftOrderId:null;
+  const ref=typeof hint.reference==='string'&&/^[a-f0-9]{24}$/.test(hint.reference)?hint.reference:null;
+  if(!draft&&!ref)return [];
+  return (await this.db.query('SELECT id FROM member_draft_orders WHERE status=ANY($1) AND (draft_order_id=$2 OR reference=$3) LIMIT 2',[LIVE,draft,ref])).rows.map((r:any)=>r.id as string);
+ }
+ async nudge(hint:{draftOrderId?:string|null;reference?:string|null}){
+  if(!this.gateway)return {checked:0};
+  const ids=await this.matching(hint);
+  for(const id of ids){
+   try{await this.advance((await this.row(this.db,id))!);}catch{this.log('Draft invoice '+id+' webhook check error');}
+  }
+  return {checked:ids.length};
+ }
+ /** Remembers a webhook delivery id; false when it was already seen (a replay is not processed again). */
+ async rememberWebhook(id:string,topic:string){
+  return (await this.db.query('INSERT INTO shopify_webhook_receipts(webhook_id,topic) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING webhook_id',[id,topic])).rows.length===1;
+ }
+ async forgetOldWebhooks(days=14){
+  await this.db.query("DELETE FROM shopify_webhook_receipts WHERE received_at<NOW()-make_interval(days=>$1)",[days]);
  }
 }

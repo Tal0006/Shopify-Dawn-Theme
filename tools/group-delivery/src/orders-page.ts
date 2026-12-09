@@ -8,7 +8,7 @@ import {escape,layout,notice,time} from './admin.js';
 import {PAYMENT_METHODS} from './orders.js';
 
 const money=(agorot:number)=>new Intl.NumberFormat('he-IL',{style:'currency',currency:'ILS'}).format(agorot/100);
-export const PAYMENT_METHOD_LABELS:Record<string,string>={CASH:'מזומן',BANK_TRANSFER:'העברה בנקאית',BIT:'ביט',PAYBOX:'פייבוקס',CARD_EXTERNAL:'כרטיס אשראי (מחוץ למערכת)',OTHER:'אחר'};
+export const PAYMENT_METHOD_LABELS:Record<string,string>={CASH:'מזומן',BANK_TRANSFER:'העברה בנקאית',BIT:'ביט',PAYBOX:'פייבוקס',CARD_EXTERNAL:'כרטיס אשראי (מחוץ למערכת)',OTHER:'אחר',SHOPIFY_CHECKOUT:'חשבונית Shopify (אומת מול Shopify)'};
 export const ORDER_ERRORS:Record<string,string>={
  INVALID_PAYMENT_RECORD:'פרטי התשלום אינם תקינים: יש לבחור אמצעי תשלום ותאריך, להקליד סכום זהה לסכום ההזמנה ולאשר שהתשלום התקבל. לא נשמר דבר.',
  PAYMENT_ALREADY_RECORDED:'כבר נרשם תשלום להזמנה הזו. כדי לשנות אותו, יש לתקן את הרישום. לא נשמר דבר.',
@@ -23,7 +23,8 @@ export const ORDER_ERRORS:Record<string,string>={
  DUPLICATE_REQUEST:'הפעולה כבר בוצעה. לא בוצע שינוי נוסף.',
  SHOPIFY_UNAVAILABLE:'לא ניתן לבדוק כרגע מחירים ומלאי מול החנות. לא בוצע שינוי; נסו שוב.',
  CART_UNAVAILABLE:'חלק מהמוצרים בהזמנה שעוברת אינם זמינים כרגע. לא בוצע שינוי.',INVALID_CART:'סל של הזמנה שעוברת אינו תקין מול החנות. לא בוצע שינוי.',
- INVALID_INPUT:'יש לבחור לפחות הזמנה אחת שעוברת למחזור החדש. לא בוצע שינוי.'};
+ INVALID_INPUT:'יש לבחור לפחות הזמנה אחת שעוברת למחזור החדש. לא בוצע שינוי.',
+ INVOICE_OPEN:'להזמנה יש חשבונית Shopify פעילה או בבדיקה. יש לטפל בה בסעיף חשבוניות התשלום לפני רישום ידני. לא נשמר דבר.'};
 export const ORDER_NOTICES:Record<string,string>={payment_recorded:'התשלום נרשם וההזמנה ננעלה לשינויים. לא נוצרה עסקה בשופיפיי או בקארדקום.',
  payment_voided:'רישום התשלום בוטל ונשמר בהיסטוריה. ההזמנה נשארת נעולה לשינויי הלקוח עד שהתשלום יוסדר. לא בוצע זיכוי.',
  payment_corrected:'רישום התשלום תוקן: הרישום הקודם נשמר כמבוטל והרישום החדש פעיל. ההזמנה נעולה.',
@@ -73,7 +74,7 @@ export function paymentsSection(data:{groupPublicId:string;overview:{paymentMode
  }).join('');
  return '<section class="card" aria-labelledby="payments-title" id="payments"><h2 id="payments-title">התאמת תשלומים שהתקבלו מחוץ למערכת</h2>'+
   (data.notice&&ORDER_NOTICES[data.notice]?notice('ok',ORDER_NOTICES[data.notice]):'')+(data.error&&ORDER_ERRORS[data.error]?notice('error',ORDER_ERRORS[data.error]):'')+
-  '<p class="muted">כל הזמנה נרשמת בנפרד, בסכום זהה לסכום ההזמנה. הרישום אינו יוצר עסקה בשופיפיי או בקארדקום ואינו מחייב איש. הזמנה ששולמה ננעלת: הלקוח לא יוכל לשנות או לבטל אותה, ויוכל לבצע הזמנה נוספת נפרדת.</p>'+
+  '<p class="muted">כל הזמנה נרשמת בנפרד, בסכום זהה לסכום ההזמנה (ואחרי חשבונית Shopify ששולמה: לסכום החשבונית, כולל משלוח). הרישום אינו יוצר עסקה בשופיפיי או בקארדקום ואינו מחייב איש. הזמנה ששולמה ננעלת: הלקוח לא יוכל לשנות או לבטל אותה, ויוכל לבצע הזמנה נוספת נפרדת.</p>'+
   '<div class="table-wrap"><table class="table"><thead><tr><th scope="col">לקוח</th><th scope="col">סכום ההזמנה</th><th scope="col">מצב משלוח</th><th scope="col">מצב תשלום</th></tr></thead><tbody>'+rows+'</tbody></table></div></section>';
 }
 // Group page link to the split workflow (groups that can still be split only).

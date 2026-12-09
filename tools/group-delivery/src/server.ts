@@ -26,6 +26,10 @@ import {CardcomService,CardcomError,type CardcomGateway} from './cardcom.js';
 import {CARDCOM_WEBHOOK_PATH} from './payments-config.js';
 import {ShopifyOrders,type OrderGateway} from './shopify-orders.js';
 import {containsCardData} from './domain.js';
+import {createHmac,timingSafeEqual} from 'node:crypto';
+import {DraftInvoices,draftInvoicesConfig,type DraftInvoicesConfig} from './draft-invoices.js';
+import {ShopifyDraftOrders,DRAFT_TAG_PREFIX,type DraftOrderGateway} from './shopify-draft-orders.js';
+import {invoicesSection,INVOICE_ERRORS,INVOICE_NOTICES} from './invoices-page.js';
 import {Finance,FinanceInputError,listFilters,rangeOf,nextBilling,UUID} from './finance.js';
 import {financePage,formValues,valuesOf,recurringValuesOf,type DialogState,type ViewParams} from './finance-page.js';
 import {Cancellations,CancellationInputError} from './cancellations.js';
@@ -36,7 +40,8 @@ import {feedbackPage} from './feedback-page.js';
 // (provider and limits; the default provider comes from cfg.recovery and is null when recovery is disabled).
 // cardcom/paymentsLog: test seams for the Cardcom gateway (default: the real CardcomService when payments are ENABLED,
 // none otherwise) and for payment log lines.
-export function createApp(db:Database,cfg:Config,validator:CartValidator=new Shopify(cfg),deps:{fetch?:(input:string,init?:RequestInit)=>Promise<Response>;health?:Partial<HealthOptions>;email?:EmailProvider|null;recoveryLimits?:Partial<RecoveryLimits>;cardcom?:CardcomGateway|null;paymentsLog?:(line:string)=>void;orders?:OrderGateway|null;now?:()=>Date;cancellationLog?:(line:string)=>void}={}){
+export function createApp(db:Database,cfg:Config,validator:CartValidator=new Shopify(cfg),deps:{fetch?:(input:string,init?:RequestInit)=>Promise<Response>;health?:Partial<HealthOptions>;email?:EmailProvider|null;recoveryLimits?:Partial<RecoveryLimits>;cardcom?:CardcomGateway|null;paymentsLog?:(line:string)=>void;orders?:OrderGateway|null;now?:()=>Date;cancellationLog?:(line:string)=>void;
+ draftInvoices?:{config?:DraftInvoicesConfig;gateway?:DraftOrderGateway|null;now?:()=>Date;log?:(line:string)=>void}}={}){
  const app=express(),areas=new Areas(db,cfg);
  // Card reservation is required for new memberships whenever Cardcom is enabled (even if misconfigured: fail closed).
  const groups=new Groups(db,cfg,validator,areas,{paymentMode:()=>cfg.payments.state==='DISABLED'?'NONE':'CARDCOM'});
@@ -58,6 +63,17 @@ export function createApp(db:Database,cfg:Config,validator:CartValidator=new Sho
  app.locals.cancellations=cancellations;
  // Post-purchase feedback from the Thank you page extension (public POST, admin page /admin/feedback).
  const feedback=new Feedback(db,cfg.feedback);
+ // Shopify Draft Order invoices (owner-issued payment links for approved groups without cards). Off unless
+ // DRAFT_INVOICES_ENABLED=true with valid Shopify credentials; misconfigured means off (fail closed).
+ const invoiceCfg=deps.draftInvoices?.config??draftInvoicesConfig(process.env,cfg.production);
+ // The gateway exists whenever the credentials are valid, so invoices issued before the flag was switched off are still
+ // reconciled, closed at pay_by and cancellable; issuing and customer links need ENABLED (DraftInvoices.enabled).
+ const invoiceGateway=deps.draftInvoices?.gateway!==undefined?deps.draftInvoices.gateway:invoiceCfg.shopify?new ShopifyDraftOrders({domain:cfg.domain,...invoiceCfg.shopify}):null;
+ const invoices=new DraftInvoices(db,groups,invoiceCfg,invoiceGateway,{now:deps.draftInvoices?.now,log:deps.draftInvoices?.log});
+ app.locals.invoices=invoices;app.locals.invoiceCfg=invoiceCfg;app.locals.invoiceGateway=invoiceGateway!==null;
+ // Webhook checks still running when the server stops finish first (each is a fresh Shopify read, never the payload).
+ const invoiceWork=new Set<Promise<unknown>>();
+ app.locals.invoicesIdle=()=>Promise.allSettled([...invoiceWork]);
  app.disable('x-powered-by');app.set('trust proxy',cfg.proxyHops);
  app.use((_req,res,next)=>{
   res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'same-origin','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
@@ -78,7 +94,7 @@ export function createApp(db:Database,cfg:Config,validator:CartValidator=new Sho
   if(!['GET','HEAD'].includes(req.method)&&(!origin||!allowed.includes(origin)||!req.is('application/json')))throw new ApiError(403,'INVALID_ORIGIN');
   // Nearest-area lookups get their own small bucket so location attempts cannot use up the join budget (or vice versa).
   // The member read is a POST only to carry the bearer token; it changes nothing, so it shares the read budget.
-  const memberRead=req.method==='POST'&&(/^\/groups\/[^/]+\/member$/.test(req.path)||/^\/reservations\/[^/]+$/.test(req.path));
+  const memberRead=req.method==='POST'&&(/^\/groups\/[^/]+\/member(\/invoice)?$/.test(req.path)||/^\/reservations\/[^/]+$/.test(req.path));
   const read=['GET','HEAD'].includes(req.method)||memberRead,nearest=req.method==='POST'&&req.path==='/areas/nearest';
   await auth.limit(req,nearest?'area-nearest':read?'public-read':'public-write',nearest?10:read?120:20,600);
   next();
@@ -90,6 +106,33 @@ export function createApp(db:Database,cfg:Config,validator:CartValidator=new Sho
   res.set({'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type','Access-Control-Max-Age':'600'});
   if(req.method==='OPTIONS'){res.status(204).end();return;}
   next();
+ });
+ // Shopify webhooks for invoices (orders and draft orders of the app). Authenticity: HMAC-SHA256 of the exact raw body
+ // with the app's client secret (X-Shopify-Hmac-Sha256), the shop must be ours. Replays: X-Shopify-Webhook-Id is
+ // remembered and a repeat is answered 200 without any work. The body only names which invoice to read again from
+ // Shopify (a draft id or the gd-draft-<reference> tag); nothing in it is ever recorded or trusted as a payment.
+ app.post('/webhooks/shopify/invoices',express.raw({type:()=>true,limit:'1mb'}),async(req,res)=>{
+  await auth.limit(req,'shopify-webhook',5000,600);
+  const secret=invoiceCfg.shopify?.clientSecret;
+  if(!secret||!invoiceGateway){res.status(404).json({error:'העמוד לא נמצא',code:'NOT_FOUND'});return;}
+  const body=Buffer.isBuffer(req.body)?req.body:Buffer.alloc(0),given=Buffer.from(String(req.get('X-Shopify-Hmac-Sha256')||''),'base64');
+  const expected=createHmac('sha256',secret).update(body).digest();
+  if(given.length!==expected.length||!timingSafeEqual(given,expected)||req.get('X-Shopify-Shop-Domain')!==cfg.domain){res.status(401).json({ok:false});return;}
+  const topic=String(req.get('X-Shopify-Topic')||''),id=String(req.get('X-Shopify-Webhook-Id')||'');
+  if(!/^[A-Za-z0-9-]{1,100}$/.test(id)||!/^[a-z_]{1,30}\/[a-z_]{1,30}$/.test(topic)){res.status(400).json({ok:false});return;}
+  if(!['orders/create','orders/paid','orders/updated','orders/cancelled','draft_orders/update','draft_orders/delete'].includes(topic)){res.json({ok:true});return;}
+  let payload:any=null;try{payload=JSON.parse(body.toString('utf8'));}catch{payload=null;}
+  const draftNumeric=topic.startsWith('draft_orders/')&&Number.isSafeInteger(payload?.id)&&payload.id>0?payload.id:null;
+  const draftOrderId=typeof payload?.admin_graphql_api_id==='string'&&topic.startsWith('draft_orders/')?payload.admin_graphql_api_id:draftNumeric?'gid://shopify/DraftOrder/'+draftNumeric:null;
+  const tag=typeof payload?.tags==='string'?payload.tags.split(',').map((t:string)=>t.trim()).find((t:string)=>t.startsWith(DRAFT_TAG_PREFIX)):undefined;
+  const hint={draftOrderId,reference:tag?tag.slice(DRAFT_TAG_PREFIX.length):null};
+  // Only deliveries that name one of our live invoices are remembered and checked (every other store event is ignored).
+  if(!(await invoices.matching(hint)).length){res.json({ok:true});return;}
+  if(!await invoices.rememberWebhook(id,topic)){res.json({ok:true,duplicate:true});return;}
+  // Answered at once (Shopify expects a fast 200); the check runs after it and the sweep repeats it if it fails.
+  res.json({ok:true});
+  const work=invoices.nudge(hint).catch(()=>console.error('Draft invoice webhook check failed.'));
+  invoiceWork.add(work);void work.finally(()=>invoiceWork.delete(work));
  });
  app.use('/api/post-purchase-feedback',express.json({limit:'8kb'}));
  // The cancellation form has its own, smaller body limit (parsed first; the general parser then skips it).
@@ -156,7 +199,7 @@ export function createApp(db:Database,cfg:Config,validator:CartValidator=new Sho
   res.type('html').send(dashboardPage({metrics,list,areas:areaList,csrf:csrfOf(res)}));
  });
  app.get('/admin/groups/:publicId',async(req,res)=>{
-  const [data,timeline,products,renewal,payments]=await Promise.all([admin.members(req.params.publicId,req.query),admin.timeline(req.params.publicId),admin.products(req.params.publicId,req.query.products==='names'),renewals.state(req.params.publicId),lifecycle.payments(req.params.publicId)]);
+  const [data,timeline,products,renewal,payments,invoiceList]=await Promise.all([admin.members(req.params.publicId,req.query),admin.timeline(req.params.publicId),admin.products(req.params.publicId,req.query.products==='names'),renewals.state(req.params.publicId),lifecycle.payments(req.params.publicId),invoices.groupInvoices(req.params.publicId)]);
   const error=typeof req.query.error==='string'&&GROUP_PAGE_ERRORS.includes(req.query.error)?req.query.error:noticeOf(req.query.error);
   // Renewal messages belong to the renewal section; the price-change step reopens the form of that one member.
   const renewalError=typeof req.query.renewalError==='string'&&RENEWAL_ERRORS[req.query.renewalError]?req.query.renewalError:undefined;
@@ -165,6 +208,9 @@ export function createApp(db:Database,cfg:Config,validator:CartValidator=new Sho
   const orderError=typeof req.query.orderError==='string'&&ORDER_ERRORS[req.query.orderError]?req.query.orderError:undefined;
   const orderNotice=typeof req.query.orderNotice==='string'&&ORDER_NOTICES[req.query.orderNotice]?req.query.orderNotice:undefined;
   const extras=groupExtras({group:data.group,products,renewal,csrf:csrfOf(res),error:renewalError,notice:noticeOf(req.query.renewalNotice),priceMember,priceTotal})+
+   invoicesSection({groupPublicId:data.group.publicId,group:data.group,orders:payments.orders,invoices:invoiceList,payHours:invoiceCfg.payHours,csrf:csrfOf(res),now:new Date(),
+    notice:typeof req.query.invoiceNotice==='string'&&INVOICE_NOTICES[req.query.invoiceNotice]?req.query.invoiceNotice:undefined,
+    error:typeof req.query.invoiceError==='string'&&INVOICE_ERRORS[req.query.invoiceError]?req.query.invoiceError:undefined})+
    paymentsSection({groupPublicId:data.group.publicId,overview:payments,csrf:csrfOf(res),notice:orderNotice,error:orderError})+splitLink({groupPublicId:data.group.publicId,group:data.group});
   res.type('html').send(groupPage({...data,timeline,extras,csrf:csrfOf(res),notice:noticeOf(req.query.notice),error,confirming:req.query.confirm==='complete'}));
  });
@@ -410,6 +456,49 @@ export function createApp(db:Database,cfg:Config,validator:CartValidator=new Sho
   try{return await run();}
   catch(error){await audit(db,{action,actor:res.locals.actor,target:id,subject,result:error instanceof ApiError&&error.status<500?'DENIED':'FAILED',detail:error instanceof ApiError?error.code:null});throw error;}
  };
+ // Shopify invoices (src/draft-invoices.ts). Same session, Origin and CSRF checks; refusals are audited. Every operation
+ // is serialized by the service (coordination lock, one live invoice per order); HTML forms report back on the group page.
+ const invoiceAction=async<T>(res:express.Response,id:string,action:'member.invoice_create'|'member.invoice_delete'|'member.invoice_review'|'group.invoice_shipping',subject:string|null,run:()=>Promise<T>):Promise<T>=>{
+  try{return await run();}
+  catch(error){await audit(db,{action,actor:res.locals.actor,target:id,subject,result:error instanceof ApiError&&error.status<500?'DENIED':'FAILED',detail:error instanceof ApiError?error.code:null});throw error;}
+ };
+ const payByOf=(value:unknown)=>{const text=typeof value==='string'?value.trim():'';const hours=/^\d{1,3}$/.test(text)?Number(text):NaN;
+  return Number.isInteger(hours)&&hours>=1&&hours<=336?new Date((deps.draftInvoices?.now??(()=>new Date()))().getTime()+hours*3600000).toISOString():'invalid';};
+ const invoiceForm=(path:string,action:Parameters<typeof invoiceAction>[2],subject:(req:express.Request)=>string|null,run:(req:express.Request,res:express.Response)=>Promise<string>)=>
+  app.post(path,async(req,res)=>{
+   const id=String(req.params.publicId),back=(q:Record<string,string>)=>'/admin/groups/'+encodeURIComponent(id)+'?'+new URLSearchParams(q).toString()+'#invoices';
+   try{res.redirect(303,back({invoiceNotice:await invoiceAction(res,id,action,subject(req),()=>run(req,res))}));}
+   catch(error){if(error instanceof ApiError&&INVOICE_ERRORS[error.code]){res.redirect(303,back({invoiceError:error.code}));return;}throw error;}
+  });
+ const confirmed=(req:express.Request)=>{if(req.body?.confirm!=='yes'&&req.body?.confirm!==true)throw new ApiError(400,'INVALID_INVOICE_REQUEST','נדרש אישור מפורש.');};
+ invoiceForm('/admin/groups/:publicId/invoices/shipping','group.invoice_shipping',()=>null,async(req,res)=>{
+  confirmed(req);const out=await invoices.setShipping(String(req.params.publicId),{shippingAgorot:amountOf(req.body?.shipping)},res.locals.actor);
+  return out.changed?'shipping_set':'shipping_unchanged';
+ });
+ invoiceForm('/admin/groups/:publicId/invoices/issue','member.invoice_create',()=>null,async(req,res)=>{
+  confirmed(req);await invoices.issueGroup(String(req.params.publicId),{payBy:payByOf(req.body?.payHours)},res.locals.actor);return 'issued';
+ });
+ invoiceForm('/admin/groups/:publicId/invoices/members/:memberId','member.invoice_create',req=>String(req.params.memberId),async(req,res)=>{
+  await invoices.issue(String(req.params.publicId),String(req.params.memberId),{payBy:payByOf(req.body?.payHours)},res.locals.actor);return 'issued';
+ });
+ invoiceForm('/admin/groups/:publicId/invoices/:invoiceId/check','member.invoice_review',()=>null,async req=>{
+  await invoices.resolveInGroup(String(req.params.publicId),String(req.params.invoiceId));return 'checked';
+ });
+ invoiceForm('/admin/groups/:publicId/invoices/:invoiceId/cancel','member.invoice_delete',()=>null,async(req,res)=>{
+  confirmed(req);await invoices.cancelInGroup(String(req.params.publicId),String(req.params.invoiceId),{confirm:true},res.locals.actor);return 'cancelled';
+ });
+ // JSON API (same rules; amounts in agorot; payBy optional ISO time; confirm:true for shipping, group issue and cancel).
+ app.get('/admin/api/groups/:publicId/invoices',async(req,res)=>res.json(await invoices.groupInvoices(req.params.publicId)));
+ app.post('/admin/api/groups/:publicId/invoices/shipping',async(req,res)=>{const id=req.params.publicId;
+  res.json(await invoiceAction(res,id,'group.invoice_shipping',null,async()=>{confirmed(req);return invoices.setShipping(id,{shippingAgorot:req.body?.shippingAgorot},res.locals.actor);}));});
+ app.post('/admin/api/groups/:publicId/invoices/issue',async(req,res)=>{const id=req.params.publicId;
+  res.json(await invoiceAction(res,id,'member.invoice_create',null,async()=>{confirmed(req);const {confirm:_c,...body}=req.body??{};return invoices.issueGroup(id,body,res.locals.actor);}));});
+ app.post('/admin/api/groups/:publicId/invoices/members/:memberId',async(req,res)=>{const {publicId:id,memberId}=req.params;
+  res.json(await invoiceAction(res,id,'member.invoice_create',memberId,()=>invoices.issue(id,memberId,req.body??{},res.locals.actor)));});
+ app.post('/admin/api/groups/:publicId/invoices/:invoiceId/check',async(req,res)=>{const {publicId:id,invoiceId}=req.params;
+  res.json(await invoiceAction(res,id,'member.invoice_review',null,()=>invoices.resolveInGroup(id,invoiceId)));});
+ app.post('/admin/api/groups/:publicId/invoices/:invoiceId/cancel',async(req,res)=>{const {publicId:id,invoiceId}=req.params;
+  res.json(await invoiceAction(res,id,'member.invoice_delete',null,()=>invoices.cancelInGroup(id,invoiceId,{confirm:req.body?.confirm===true},res.locals.actor)));});
  app.post('/admin/api/groups/:publicId/members/:memberId/external-payment',async(req,res)=>{
   const {publicId:id,memberId}=req.params;
   res.json(await orderAction(res,id,'member.payment_attest',memberId,()=>lifecycle.attestPayment(id,memberId,req.body,res.locals.actor)));
@@ -593,6 +682,8 @@ export function createApp(db:Database,cfg:Config,validator:CartValidator=new Sho
  app.post('/api/v1/groups/:publicId/update-pledge',async(req,res)=>res.json(await groups.update(req.params.publicId,bearer(req),req.body)));
  // Member-only: the receipt holder's pledge and stored cart re-checked against Shopify (no contact details or token).
  app.post('/api/v1/groups/:publicId/member',async(req,res)=>res.json(await groups.memberState(req.params.publicId,bearer(req))));
+ // Member-only: the order's Shopify invoice (status, amounts, deadline; the payment link only while it is payable).
+ app.post('/api/v1/groups/:publicId/member/invoice',async(req,res)=>res.json(await invoices.memberInvoice(req.params.publicId,bearer(req))));
  // Explicit withdrawal; needs the member token and {"confirm":true}. A cart update never withdraws.
  // Card reservation (Cardcom, no charge now). reserve returns the Cardcom page URL and the receipt the browser keeps;
  // the membership exists only after Cardcom confirms the token server-to-server (webhook or the status read below).
@@ -674,8 +765,18 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const retention=()=>void (app.locals.cancellations as Cancellations).purgeExpired().then(result=>{if(result.purged)console.info('Group delivery cancellation retention removed personal data from '+result.purged+' request(s).');})
    .catch(()=>console.error('Group delivery cancellation retention run failed.'));
   if(cfg.cancellations.retentionDays!==null){retention();setInterval(retention,6*3600000).unref();}
+  // Shopify invoices: periodic reconciliation (creations, payments, deadlines, unfinished deletions), only when enabled.
+  const invoiceCfg=app.locals.invoiceCfg as DraftInvoicesConfig;
+  if(invoiceCfg.state==='MISCONFIGURED')console.warn('Shopify invoices are disabled until configured: '+invoiceCfg.problems.join(' '));
+  if(invoiceCfg.state==='ENABLED'&&!invoiceCfg.paymentGateways.length)console.warn('Shopify invoices: DRAFT_INVOICE_PAYMENT_GATEWAYS is empty, so every paid invoice waits for owner review.');
+  if(app.locals.invoiceGateway){
+   let sweeping=false;
+   const sweep=()=>{if(sweeping)return;sweeping=true;const inv=app.locals.invoices as DraftInvoices;
+    void inv.sweep().then(r=>{if(r.checked)console.info('Draft invoices checked: '+r.checked);}).then(()=>inv.forgetOldWebhooks()).catch(()=>console.error('Draft invoice sweep failed.')).finally(()=>{sweeping=false;});};
+   setTimeout(sweep,30000).unref();setInterval(sweep,invoiceCfg.sweepMinutes*60000).unref();
+  }
   // Recovery emails still being sent finish before the pool closes.
-  const stop=()=>{server.close(()=>{void Promise.all([(app.locals.recovery as Recovery).idle(),(app.locals.payments as Payments).idle(),(app.locals.cancellations as Cancellations).idle()]).then(()=>db!.end()).then(()=>process.exit(0));});setTimeout(()=>process.exit(1),10000).unref();};
+  const stop=()=>{server.close(()=>{void Promise.all([(app.locals.recovery as Recovery).idle(),(app.locals.payments as Payments).idle(),(app.locals.cancellations as Cancellations).idle(),(app.locals.invoicesIdle as ()=>Promise<unknown>)()]).then(()=>db!.end()).then(()=>process.exit(0));});setTimeout(()=>process.exit(1),10000).unref();};
   process.on('SIGTERM',stop);process.on('SIGINT',stop);
  }catch {
   console.error('Group delivery startup failed. Check configuration and database connectivity.'); }
