@@ -59,6 +59,10 @@ export class Orders {
      return {memberId:member.id,recorded:false,locked:true};
     throw new ApiError(409,'PAYMENT_ALREADY_RECORDED','כבר נרשם תשלום להזמנה הזו.');
    }
+   // A Shopify invoice that may still be paid (or is waiting for the owner) must be cancelled first, so the customer
+   // can never pay twice (migration 030; the table is empty while DRAFT_INVOICES_ENABLED is off).
+   if((await db.query("SELECT 1 FROM member_draft_orders WHERE member_id=$1 AND status IN ('CREATING','OPEN','DELETING','REVIEW')",[member.id])).rows.length)
+    throw new ApiError(409,'INVOICE_OPEN','להזמנה יש חשבונית Shopify פתוחה. יש לבטל אותה לפני רישום תשלום ידני.');
    await db.query(`INSERT INTO member_payment_records(id,member_id,group_id,amount_agorot,method,received_on,reference,cart_fingerprint,attested_by)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[randomUUID(),member.id,group.id,amount,body.method,day,note,member.fingerprint,actor]);
    if(member.order_state==='OPEN')await db.query("UPDATE group_members SET order_state='LOCKED',locked_at=NOW(),locked_reason='PAID_EXTERNAL',updated_at=NOW() WHERE id=$1",[member.id]);
