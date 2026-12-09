@@ -4,16 +4,15 @@
 // BASELINE cart version per order, keep the duplicate protection for open orders, and be a no-op when run again.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile,readdir,mkdtemp} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {readFile,readdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {PGlite} from '@electric-sql/pglite';
 import {migrate} from '../src/db.js';
+import {tempPGlite} from './temp-db.js';
 
 const MIG=new URL('../migrations/',import.meta.url);
 async function through(last:string){
- const db=new PGlite(await mkdtemp(join(tmpdir(),'m018-')));
+ const db=await tempPGlite('m018-');
  await db.query('CREATE TABLE IF NOT EXISTS schema_migration_lock (id integer PRIMARY KEY)');
  await db.query('INSERT INTO schema_migration_lock(id) VALUES(1) ON CONFLICT DO NOTHING');
  await db.query('CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)');

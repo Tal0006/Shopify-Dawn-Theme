@@ -2,9 +2,7 @@
 // Storefront API and the in-memory email provider (no email ever leaves the test).
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join as joinPath} from 'node:path';
+import {tempDir,removeTempDir} from './temp-db.js';
 import {PGlite} from '@electric-sql/pglite';
 import {createApp} from '../src/server.js';
 import {Groups} from '../src/groups.js';
@@ -22,7 +20,7 @@ const AREA={ashdod:'6f1a2c00-0002-4a00-8000-0000000000a2',ashkelon:'6f1a2c00-000
 const ENV={PORT:'4330',DATABASE_URL:'postgresql://test',ADMIN_USERNAME:'merchant',ADMIN_PASSWORD:'testing-password-long-only',SESSION_SECRET:'testing-session-secret-not-real-00000000',SHOPIFY_STORE_DOMAIN:'example.myshopify.com',SHOPIFY_STOREFRONT_PRIVATE_TOKEN:'test-private-shopify-token',APP_ORIGIN:'http://127.0.0.1:4330'};
 
 async function fixture(email:EmailProvider|null){
- const dir=await mkdtemp(joinPath(tmpdir(),'fankee-recovery-db-'));
+ const dir=await tempDir('fankee-recovery-db-');
  const engine=new PGlite(dir);
  let tail=Promise.resolve();
  async function acquire(){let release!:()=>void;const wait=tail;tail=new Promise<void>(r=>release=r);await wait;return release;}
@@ -46,7 +44,7 @@ async function fixture(email:EmailProvider|null){
  let n=0;
  const person=()=>({email:'Member'+(++n)+'@Example.test',phone:'050-'+String(1000000+n)});
  const join=async(area=AREA.ashdod,who=person())=>{const r=await post('/groups/join',{...who,areaPublicId:area,lines:[{variantId:'1',quantity:2}]});assert.equal(r.status,201,r.text);return {...who,token:r.body.memberToken as string,group:r.body.group.publicId as string};};
- const close=async()=>{await recovery.idle();await new Promise(r=>server.close(r));await engine.close();await rm(dir,{recursive:true,force:true});};
+ const close=async()=>{await recovery.idle();await new Promise(r=>server.close(r));await engine.close();await removeTempDir(dir);};
  const areas=new Areas(db,cfg),groups=new Groups(db,cfg,validator,areas),admin=new AdminData(db,groups,validator);
  return {db,cfg,app,recovery,post,join,person,close,admin};
 }

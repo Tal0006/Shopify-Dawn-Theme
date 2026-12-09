@@ -1,8 +1,6 @@
 // Shared fixture for the admin dashboard tests: on-disk PGlite with the real migrations, the real Express app, a mocked
 // Shopify Storefront API (counts requests) and seeded groups/members covering every dashboard state.
-import {mkdtemp,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {tempDir,removeTempDir} from './temp-db.js';
 import {PGlite} from '@electric-sql/pglite';
 import {createApp} from '../src/server.js';
 import {Groups} from '../src/groups.js';
@@ -16,7 +14,7 @@ export const AREA={beerSheva:'6f1a2c00-0001-4a00-8000-0000000000a1',ashdod:'6f1a
 // options: OPS_* settings, the email provider and cancellation log seams, a handler for outbound requests outside the local service (default: refused, so no test
 // ever reaches the internet), health-check timings and the finance clock (now). faults.selectOne simulates the ops database check failing.
 export async function adminFixture(options:{env?:Record<string,string>;external?:(url:string,init?:RequestInit)=>Promise<Response>;health?:Partial<HealthOptions>;now?:()=>Date;email?:EmailProvider|null;cancellationLog?:(line:string)=>void}={}){
- const dir=await mkdtemp(join(tmpdir(),'fankee-admin-db-'));
+ const dir=await tempDir('fankee-admin-db-');
  const engine=new PGlite(dir);
  let tail=Promise.resolve();
  async function acquire(){let release!:()=>void;const wait=tail;tail=new Promise<void>(r=>release=r);await wait;return release;}
@@ -74,7 +72,7 @@ export async function adminFixture(options:{env?:Record<string,string>;external?
  };
  const close=async()=>{
   await new Promise<void>(r=>server.close(()=>r()));await engine.close();
-  if(resolve(dir).startsWith(join(resolve(tmpdir()),'fankee-admin-db-')))await rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+  await removeTempDir(dir);
  };
  return {db,cfg,groups,shopify,seed,login,close,person,faults,outbound};
 }
