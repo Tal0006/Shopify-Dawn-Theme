@@ -1,9 +1,7 @@
 // Card reservation fixture: on-disk PGlite with the real migrations, the real Express app, a mocked Shopify Storefront
 // API and a fake Cardcom JSON API v11 at the HTTP level (the real CardcomService builds and validates every request).
 // No request ever leaves the process; no real terminal, card or charge is involved.
-import {mkdtemp,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {tempDir,removeTempDir} from './temp-db.js';
 import {randomUUID} from 'node:crypto';
 import {PGlite} from '@electric-sql/pglite';
 import {createApp} from '../src/server.js';
@@ -163,7 +161,7 @@ export function fakeShopifyAdmin(){
  return {state,http,completeCancels};
 }
 export async function paymentsFixture(env:Record<string,string>=CARDCOM_ENV){
- const dir=await mkdtemp(join(tmpdir(),'fankee-pay-db-'));
+ const dir=await tempDir('fankee-pay-db-');
  const engine=new PGlite(dir);
  let tail=Promise.resolve();
  async function acquire(){let release!:()=>void;const wait=tail;tail=new Promise<void>(r=>release=r);await wait;return release;}
@@ -224,7 +222,7 @@ export async function paymentsFixture(env:Record<string,string>=CARDCOM_ENV){
  const close=async()=>{
   await payments.idle();
   await new Promise<void>(r=>server.close(()=>r()));await engine.close();
-  if(resolve(dir).startsWith(join(resolve(tmpdir()),'fankee-pay-db-')))await rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+  await removeTempDir(dir);
  };
  return {db,cfg,shopify,shopifyAdmin,cardcom,logs,bodies,send,bearer,person,cart,reserve,webhook,join:join_,login,adminPost,payments,close};
 }

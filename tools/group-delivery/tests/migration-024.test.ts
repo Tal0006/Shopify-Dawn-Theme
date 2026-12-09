@@ -5,17 +5,16 @@
 // which refuses while any synchronization is claimed, uncertain or under review.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile,readdir,mkdtemp} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {readFile,readdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {PGlite} from '@electric-sql/pglite';
 import {migrate} from '../src/db.js';
+import {tempPGlite} from './temp-db.js';
 
 const MIG=new URL('../migrations/',import.meta.url);
 const files=async()=>(await readdir(MIG)).filter(n=>/^\d+.*\.sql$/.test(n)).sort();
 async function through(last:string){
- const db=new PGlite(await mkdtemp(join(tmpdir(),'m024-')));
+ const db=await tempPGlite('m024-');
  await db.query('CREATE TABLE IF NOT EXISTS schema_migration_lock (id integer PRIMARY KEY)');
  await db.query('INSERT INTO schema_migration_lock(id) VALUES(1) ON CONFLICT DO NOTHING');
  await db.query('CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)');
@@ -88,7 +87,7 @@ test('Migration 024 on a production-shaped 001-018 database',{timeout:300000},as
   assert.equal((await rows(db,'SELECT count(*)::int AS n FROM schema_migrations'))[0].n,(await files()).length);
  });
  await t.test('same schema as a fresh 001-024 database',async()=>{
-  const fresh=new PGlite(await mkdtemp(join(tmpdir(),'m024-fresh-')));
+  const fresh=await tempPGlite('m024-fresh-');
   await migrate(wrap(fresh));
   assert.deepEqual(await schema(fresh),await schema(db));
   const states=(await schema(fresh)).checks.find((c:any)=>c.conname==='group_payment_charges_shopify_payment_state_check').d;
@@ -162,7 +161,7 @@ test('Manual rollback of 024 (ops/rollback-024-payment-sync-claims.sql)',{timeou
   await db.query("UPDATE group_payment_charges SET shopify_payment_state='SYNC_REQUIRED',updated_at=NOW() WHERE id=$1 AND status='SUCCEEDED' AND shopify_payment_state<>'SYNCED'",[ids.notStarted]);
   await migrate(wrap(db));
   assert.equal((await rows(db,"SELECT count(*)::int AS n FROM schema_migrations WHERE name='024_payment_sync_claims.sql'"))[0].n,1,'024 re-applied');
-  const fresh=new PGlite(await mkdtemp(join(tmpdir(),'m024-again-')));await migrate(wrap(fresh));
+  const fresh=await tempPGlite('m024-again-');await migrate(wrap(fresh));
   assert.deepEqual(await schema(db),await schema(fresh),'same schema as a fresh database after re-applying');await fresh.close();
  });
  await db.close();

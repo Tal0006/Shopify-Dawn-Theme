@@ -4,16 +4,15 @@
 // BASELINE cart version per order, keep the duplicate protection for open orders, and be a no-op when run again.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile,readdir,mkdtemp} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {readFile,readdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {PGlite} from '@electric-sql/pglite';
 import {migrate} from '../src/db.js';
+import {tempPGlite} from './temp-db.js';
 
 const MIG=new URL('../migrations/',import.meta.url);
 async function through(last:string){
- const db=new PGlite(await mkdtemp(join(tmpdir(),'m018-')));
+ const db=await tempPGlite('m018-');
  await db.query('CREATE TABLE IF NOT EXISTS schema_migration_lock (id integer PRIMARY KEY)');
  await db.query('INSERT INTO schema_migration_lock(id) VALUES(1) ON CONFLICT DO NOTHING');
  await db.query('CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)');
@@ -31,7 +30,8 @@ const rows=async(db:PGlite,sql:string,v:any[]=[])=>(await db.query(sql,v)).rows 
 // Every existing column of every existing row, as text (the columns 018 adds are left out).
 const fingerprint=async(db:PGlite)=>({
  members:(await rows(db,"SELECT md5(string_agg((to_jsonb(m)-'order_state'-'locked_at'-'locked_reason')::text,',' ORDER BY id)) AS h FROM group_members m"))[0].h,
- groups:(await rows(db,"SELECT md5(string_agg(to_jsonb(g)::text,',' ORDER BY id)) AS h FROM delivery_groups g"))[0].h,
+ // Later additive columns (031: invoice_shipping_*) are left out; their own migration test checks them.
+ groups:(await rows(db,"SELECT md5(string_agg((to_jsonb(g)-'invoice_shipping_agorot'-'invoice_shipping_set_at'-'invoice_shipping_set_by')::text,',' ORDER BY id)) AS h FROM delivery_groups g"))[0].h,
  tokens:(await rows(db,"SELECT md5(string_agg(to_jsonb(t)::text,',' ORDER BY id)) AS h FROM member_tokens t"))[0].h,
  reconfirmations:(await rows(db,"SELECT md5(string_agg(to_jsonb(r)::text,',' ORDER BY id)) AS h FROM member_reconfirmations r"))[0].h});
 

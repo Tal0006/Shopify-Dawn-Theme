@@ -31,6 +31,18 @@
   return {status:member.status,pledgedTotalAgorot:member.pledgedTotalAgorot,cartCheck:member.cartCheck,cart:member.cart,payment:paymentShape(member.payment),
    locked:member.orderState==='LOCKED',linked};
  };
+ // The order's Shopify invoice (POST /groups/:id/member/invoice). The payment link is accepted only with OPEN and only as
+ // a plain https URL; any other shape is ignored (no invoice shown).
+ const INVOICE_STATUSES=new Set(['OPEN','PAID','PENDING','REVIEW','ON_HOLD','EXPIRED','CANCELLED']);
+ // Shopify invoice pages live on the store's own domains only (the section lists them; *.myshopify.com is always ours).
+ const payLink=(value,hosts)=>{if(typeof value!=='string'||value.length>2048)return null;try{const u=new URL(value);const host=u.hostname.toLowerCase();
+  return u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&(hosts.has(host)||/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(host))?u.href:null;}catch{return null;}};
+ const invoiceShape=(invoice,hosts)=>{
+  if(!invoice||!INVOICE_STATUSES.has(invoice.status)||!count(invoice.amountAgorot)||!count(invoice.shippingAgorot)||!Number.isFinite(Date.parse(invoice.payBy)))return null;
+  const url=invoice.status==='OPEN'?payLink(invoice.invoiceUrl,hosts):null;
+  if(invoice.status==='OPEN'&&!url)return null;
+  return {status:invoice.status,amountAgorot:invoice.amountAgorot,shippingAgorot:invoice.shippingAgorot,payBy:invoice.payBy,url};
+ };
  class GroupDelivery extends HTMLElement {
   // Render cold starts can take close to a minute: announce the wait, then fail at a finite limit.
   static wakeDelay=12000;
@@ -610,6 +622,28 @@
    }else this.querySelector('[data-consent-change-check]').checked=false;
    change.hidden=!waiting;
    this.querySelector('[data-consent-change-confirm]').disabled=!waiting||!this.querySelector('[data-consent-change-check]').checked;
+   this.renderInvoice(pledged&&!payment&&this.group?.status==='APPROVED'?member:null);
+  }
+  // Approved group without cards: the order's Shopify invoice, read once per member read (lazily, after the group is
+  // shown). The link is shown only when the service says the invoice is payable now; otherwise a status sentence only.
+  renderInvoice(member){
+   const box=this.querySelector('[data-member-invoice]'),text=this.querySelector('[data-member-invoice-text]'),link=this.querySelector('[data-member-invoice-link]');
+   if(member&&member.invoice===undefined&&!member.invoiceLoading)this.loadInvoice(member);
+   const invoice=member?.invoice||null;
+   if(!invoice){box.hidden=true;link.hidden=true;link.removeAttribute('href');return;}
+   const open=invoice.status==='OPEN'&&!!invoice.url&&Date.parse(invoice.payBy)>Date.now();
+   const deadline=new Intl.DateTimeFormat(this.dataset.locale==='en'?'en-GB':'he-IL',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Jerusalem'}).format(new Date(invoice.payBy));
+   text.textContent=open?this.dataset.invoiceOpen.replace('__AMOUNT__',this.currency.format(invoice.amountAgorot/100)).replace('__SHIPPING__',this.currency.format(invoice.shippingAgorot/100)).replace('__DEADLINE__',deadline)
+    :{PAID:this.dataset.invoicePaid,PENDING:this.dataset.invoicePending,REVIEW:this.dataset.invoiceReview,ON_HOLD:this.dataset.invoiceOnHold,EXPIRED:this.dataset.invoiceExpired,CANCELLED:this.dataset.invoiceCancelled,OPEN:this.dataset.invoiceExpired}[invoice.status]||'';
+   if(open)link.href=invoice.url;else link.removeAttribute('href');
+   link.hidden=!open;box.hidden=!text.textContent;
+  }
+  loadInvoice(member){
+   const receipt=this.receiptFor(member.publicId);if(!receipt)return;
+   member.invoiceLoading=true;
+   // A failure only means no invoice is shown; it never deletes the receipt or changes the membership.
+   void this.api('/groups/'+member.publicId+'/member/invoice',{},receipt.memberToken).then(result=>{member.invoice=invoiceShape(result?.invoice,new Set(String(this.dataset.invoiceHosts||'').toLowerCase().split(',').map(h=>h.trim()).filter(Boolean)));},()=>{member.invoice=null;})
+    .finally(()=>{member.invoiceLoading=false;if(this.isConnected&&this.member===member)this.controls();});
   }
   // The amount the shopper consents to: the service-validated pledge from the search, otherwise (renewing from the
   // group panel) the Shopify cart total; the service re-prices it and asks again (PLEDGE_AMOUNT_CHANGED) if it differs.

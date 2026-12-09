@@ -1,8 +1,6 @@
 // Shared fixture for the admin dashboard tests: on-disk PGlite with the real migrations, the real Express app, a mocked
 // Shopify Storefront API (counts requests) and seeded groups/members covering every dashboard state.
-import {mkdtemp,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {tempDir,removeTempDir} from './temp-db.js';
 import {PGlite} from '@electric-sql/pglite';
 import {createApp} from '../src/server.js';
 import {Groups} from '../src/groups.js';
@@ -12,11 +10,14 @@ import {config} from '../src/config.js';
 import {migrate,type Database,type Connection} from '../src/db.js';
 import type {HealthOptions} from '../src/system.js';
 import type {EmailProvider} from '../src/email.js';
+import type {DraftInvoicesConfig} from '../src/draft-invoices.js';
+import type {DraftOrderGateway} from '../src/shopify-draft-orders.js';
 export const AREA={beerSheva:'6f1a2c00-0001-4a00-8000-0000000000a1',ashdod:'6f1a2c00-0002-4a00-8000-0000000000a2',ashkelon:'6f1a2c00-0003-4a00-8000-0000000000a3',sderot:'6f1a2c00-0007-4a00-8000-0000000000a7'};
 // options: OPS_* settings, the email provider and cancellation log seams, a handler for outbound requests outside the local service (default: refused, so no test
 // ever reaches the internet), health-check timings and the finance clock (now). faults.selectOne simulates the ops database check failing.
-export async function adminFixture(options:{env?:Record<string,string>;external?:(url:string,init?:RequestInit)=>Promise<Response>;health?:Partial<HealthOptions>;now?:()=>Date;email?:EmailProvider|null;cancellationLog?:(line:string)=>void}={}){
- const dir=await mkdtemp(join(tmpdir(),'fankee-admin-db-'));
+export async function adminFixture(options:{env?:Record<string,string>;external?:(url:string,init?:RequestInit)=>Promise<Response>;health?:Partial<HealthOptions>;now?:()=>Date;email?:EmailProvider|null;cancellationLog?:(line:string)=>void;
+ draftInvoices?:{config?:DraftInvoicesConfig;gateway?:DraftOrderGateway|null;now?:()=>Date;log?:(line:string)=>void}}={}){
+ const dir=await tempDir('fankee-admin-db-');
  const engine=new PGlite(dir);
  let tail=Promise.resolve();
  async function acquire(){let release!:()=>void;const wait=tail;tail=new Promise<void>(r=>release=r);await wait;return release;}
@@ -36,7 +37,7 @@ export async function adminFixture(options:{env?:Record<string,string>;external?
  });
  await migrate(db);
  const areas=new Areas(db,cfg),groups=new Groups(db,cfg,validator,areas),outbound:{url:string;method:string}[]=[];
- const app=createApp(db,cfg,validator,{health:options.health,now:options.now,email:options.email,cancellationLog:options.cancellationLog,fetch:async(url,init)=>{
+ const app=createApp(db,cfg,validator,{draftInvoices:options.draftInvoices??{config:{state:'DISABLED',problems:[],payHours:48,reserveHours:2,acceptTestOrders:false,sweepMinutes:10},gateway:null},health:options.health,now:options.now,email:options.email,cancellationLog:options.cancellationLog,fetch:async(url,init)=>{
   outbound.push({url,method:init?.method||'GET'});
   if(url.startsWith(cfg.origin+'/'))return fetch(url,init);
   if(options.external)return options.external(url,init);
@@ -74,7 +75,7 @@ export async function adminFixture(options:{env?:Record<string,string>;external?
  };
  const close=async()=>{
   await new Promise<void>(r=>server.close(()=>r()));await engine.close();
-  if(resolve(dir).startsWith(join(resolve(tmpdir()),'fankee-admin-db-')))await rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+  await removeTempDir(dir);
  };
- return {db,cfg,groups,shopify,seed,login,close,person,faults,outbound};
+ return {db,cfg,groups,shopify,seed,login,close,person,faults,outbound,app};
 }

@@ -16,6 +16,13 @@ import {auditStrict} from './audit.js';
 import {reference} from './renewals.js';
 
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+// The amount a payment record of this order must carry: the order's pledged total, or, once a Shopify invoice of the
+// order was paid (migration 030), that invoice's amount (products and the group's shipping). Card groups never get here.
+async function expectedPayment(db:Queryable,member:{id:string;pledged_total_agorot:string|number;fingerprint:string}){
+ // Only while the paid invoice is for the order's current cart (a released and edited order is priced as it is now).
+ const paid=(await db.query("SELECT amount_agorot FROM member_draft_orders WHERE member_id=$1 AND status='PAID' AND cart_fingerprint=$2 ORDER BY paid_at DESC LIMIT 1",[member.id,member.fingerprint])).rows[0];
+ return Number(paid?paid.amount_agorot:member.pledged_total_agorot);
+}
 export const PAYMENT_METHODS=['CASH','BANK_TRANSFER','BIT','PAYBOX','CARD_EXTERNAL','OTHER'] as const;
 export const SPLIT_REASONS=['PAID_ORDERS_DELIVERED','ORDER_OVERWRITE_RECONCILIATION'] as const;
 // Device receipts a linked order can get through its first order's receipt (one per device; a bound against abuse).
@@ -51,7 +58,8 @@ export class Orders {
    const member=(await db.query('SELECT id,status,pledged_total_agorot,order_state,md5(cart_snapshot::text) AS fingerprint FROM group_members WHERE id=$1 AND group_id=$2 FOR UPDATE',[memberId,group.id])).rows[0];
    if(!member)throw new ApiError(404,'MEMBER_NOT_FOUND','הלקוח לא נמצא בקבוצה הזאת.');
    if(member.status!==ACTIVE_MEMBER_STATUS)throw new ApiError(409,'INVALID_PAYMENT_RECORD','ההזמנה אינה פעילה.');
-   if(Number(member.pledged_total_agorot)!==amount)throw new ApiError(409,'INVALID_PAYMENT_RECORD','הסכום חייב להיות זהה לסכום ההזמנה ('+(Number(member.pledged_total_agorot)/100).toFixed(2)+' ₪).');
+   const expected=await expectedPayment(db,member);
+   if(expected!==amount)throw new ApiError(409,'INVALID_PAYMENT_RECORD','הסכום חייב להיות זהה לסכום ההזמנה ('+(expected/100).toFixed(2)+' ₪).');
    const existing=(await db.query("SELECT amount_agorot,cart_fingerprint,method,to_char(received_on,'YYYY-MM-DD') AS day,reference FROM member_payment_records WHERE member_id=$1 AND voided_at IS NULL",[member.id])).rows[0];
    if(existing){
     // Only an exact retry of the same record is a no-op; any other record needs the existing one voided first.
@@ -59,6 +67,10 @@ export class Orders {
      return {memberId:member.id,recorded:false,locked:true};
     throw new ApiError(409,'PAYMENT_ALREADY_RECORDED','כבר נרשם תשלום להזמנה הזו.');
    }
+   // A Shopify invoice that may still be paid (or is waiting for the owner) must be cancelled first, so the customer
+   // can never pay twice (migration 030; the table is empty while DRAFT_INVOICES_ENABLED is off).
+   if((await db.query("SELECT 1 FROM member_draft_orders WHERE member_id=$1 AND status IN ('CREATING','OPEN','DELETING','REVIEW')",[member.id])).rows.length)
+    throw new ApiError(409,'INVOICE_OPEN','להזמנה יש חשבונית Shopify פתוחה. יש לבטל אותה לפני רישום תשלום ידני.');
    await db.query(`INSERT INTO member_payment_records(id,member_id,group_id,amount_agorot,method,received_on,reference,cart_fingerprint,attested_by)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[randomUUID(),member.id,group.id,amount,body.method,day,note,member.fingerprint,actor]);
    if(member.order_state==='OPEN')await db.query("UPDATE group_members SET order_state='LOCKED',locked_at=NOW(),locked_reason='PAID_EXTERNAL',updated_at=NOW() WHERE id=$1",[member.id]);
@@ -83,7 +95,8 @@ export class Orders {
    if(!member)throw new ApiError(404,'MEMBER_NOT_FOUND','הלקוח לא נמצא בקבוצה הזאת.');
    const active=(await db.query('SELECT id,amount_agorot FROM member_payment_records WHERE member_id=$1 AND voided_at IS NULL FOR UPDATE',[member.id])).rows[0];
    if(!active)throw new ApiError(409,'NO_PAYMENT_RECORD','אין תשלום רשום להזמנה הזו.');
-   if(replacement&&Number(member.pledged_total_agorot)!==replacement.amount)throw new ApiError(409,'INVALID_PAYMENT_RECORD','הסכום המתוקן חייב להיות זהה לסכום ההזמנה ('+(Number(member.pledged_total_agorot)/100).toFixed(2)+' ₪).');
+   const expected=await expectedPayment(db,member);
+   if(replacement&&expected!==replacement.amount)throw new ApiError(409,'INVALID_PAYMENT_RECORD','הסכום המתוקן חייב להיות זהה לסכום ההזמנה ('+(expected/100).toFixed(2)+' ₪).');
    await db.query('UPDATE member_payment_records SET voided_at=NOW(),voided_by=$2,void_reason=$3 WHERE id=$1',[active.id,actor,why]);
    await auditStrict(db,{action:'member.payment_void',actor,target,subject:member.id,result:'OK',amountAgorot:Number(active.amount_agorot),detail:replacement?'CORRECTED':'VOIDED'});
    let corrected=null;

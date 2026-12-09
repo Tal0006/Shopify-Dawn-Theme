@@ -1,9 +1,8 @@
 
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {readFile} from 'node:fs/promises';
+import {tempDir,removeTempDir} from './temp-db.js';
 import {PGlite} from '@electric-sql/pglite';
 import {createApp} from '../src/server.js';
 import {Groups} from '../src/groups.js';
@@ -34,7 +33,7 @@ function harness(dir:string){
  return {state,db};
 }
 test('Durable PostgreSQL group service',{timeout:180000},async t=>{
- const dir=await mkdtemp(join(tmpdir(),'fankee-group-db-'));const {state,db}=harness(dir);
+ const dir=await tempDir('fankee-group-db-');const {state,db}=harness(dir);
  const writes=()=>state.log!.filter(entry=>/^(INSERT|UPDATE|DELETE|TRUNCATE)/i.test(entry.sql)).map(entry=>entry.sql);
  const cfg=config({PORT:'4330',DATABASE_URL:'postgresql://test',ADMIN_USERNAME:'merchant',ADMIN_PASSWORD:'testing-password-long-only',SESSION_SECRET:'testing-session-secret-not-real-00000000',SHOPIFY_STORE_DOMAIN:'example.myshopify.com',SHOPIFY_STOREFRONT_PRIVATE_TOKEN:'test-private-shopify-token',APP_ORIGIN:'http://127.0.0.1:4330'});
  let mode='ok';
@@ -462,12 +461,12 @@ test('Durable PostgreSQL group service',{timeout:180000},async t=>{
   });
  }finally{
   await new Promise<void>(r=>server.close(()=>r()));await state.engine.close();
-  if(resolve(dir).startsWith(join(resolve(tmpdir()),'fankee-group-db-')))await rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+  await removeTempDir(dir);
  }
 });
 // Upgrade path: a database that already ran 001 with legacy groups, then receives 002.
 test('Delivery-areas migration maps only exact text-only legacy groups and rewrites nothing',{timeout:120000},async()=>{
- const dir=await mkdtemp(join(tmpdir(),'fankee-group-db-'));const {state,db}=harness(dir);
+ const dir=await tempDir('fankee-group-db-');const {state,db}=harness(dir);
  try{
   await db.query(await readFile(new URL('../migrations/001_initial.sql',import.meta.url),'utf8'));
   await db.query('CREATE TABLE schema_migrations (name text PRIMARY KEY)');
@@ -505,6 +504,6 @@ test('Delivery-areas migration maps only exact text-only legacy groups and rewri
   await assert.rejects(()=>service.join(ids.unknown,{email:'later@example.test',phone:'+972502222222',areaPublicId:AREA.ashdod,lines:[{variantId:'1',quantity:1}]}),(e:any)=>e.code==='LOCATION_OUTSIDE_GROUP');
  }finally{
   await state.engine.close();
-  if(resolve(dir).startsWith(join(resolve(tmpdir()),'fankee-group-db-')))await rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+  await removeTempDir(dir);
  }
 });
