@@ -8,9 +8,15 @@ embedded = true
 [webhooks]
 api_version = "2026-10"
 
+# Group Delivery invoices (Draft Orders). A delivery is only a trigger to re-read Shopify; the service records nothing
+# from its body, and the 10-minute sweep still reconciles if a delivery is lost. Signed with this app's client secret.
+[[webhooks.subscriptions]]
+topics = [ "orders/paid", "orders/cancelled", "draft_orders/update", "draft_orders/delete" ]
+uri = "https://fankee-group-delivery.onrender.com/webhooks/shopify/invoices"
+
 [access_scopes]
 # Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
-scopes = "write_orders"
+scopes = "write_orders,write_draft_orders"
 optional_scopes = [ ]
 use_legacy_install_flow = false
 
