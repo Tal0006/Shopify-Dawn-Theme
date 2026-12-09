@@ -79,6 +79,11 @@ test('scope: write_draft_orders and read_products are required before any mutati
  const noProducts=fakeShopify({GroupDeliveryDraftScopes:()=>ok(scopes('write_orders','write_draft_orders'))});
  await assert.rejects(noProducts.client.createDraft(input()),kind('SCOPE_MISSING',false));
  assert.deepEqual(noProducts.ops(),['GroupDeliveryDraftScopes'],'no draft created without read_products');
+ // ...but deletion (owner cancel, expired deadline) still works: a payable draft is never stranded by a lost read_products.
+ const deleteOnly=fakeShopify({GroupDeliveryDraftScopes:()=>ok(scopes('write_orders','write_draft_orders')),
+  GroupDeliveryDraftDelete:()=>ok({data:{draftOrderDelete:{deletedId:DRAFT,userErrors:[]}}})});
+ assert.deepEqual(await deleteOnly.client.deleteDraft(DRAFT),{state:'DELETED'});
+ assert.deepEqual(deleteOnly.ops(),['GroupDeliveryDraftScopes','GroupDeliveryDraftDelete']);
  const writeProducts=fakeShopify({GroupDeliveryDraftScopes:()=>ok(scopes('write_products','write_draft_orders')),
   GroupDeliveryDraftCreate:()=>ok({data:{draftOrderCreate:{draftOrder:draftNode(),userErrors:[]}}})});
  assert.equal((await writeProducts.client.createDraft(input())).state,'CREATED','write_products implies read access');

@@ -23,7 +23,7 @@ import {ShopifyAdminAuth,ShopifyAuthError} from './shopify-auth.js';
 
 export interface DraftOrdersSettings {domain:string;clientId:string;clientSecret:string;version:string}
 // Same meaning as shopify-orders.ts OrderErrorKind, plus:
-// SCOPE_MISSING: the app lacks write_draft_orders or read_products (nothing sent; fail closed, not retried automatically).
+// SCOPE_MISSING: the app lacks write_draft_orders (or, to create, read_products) (nothing sent; fail closed, not retried automatically).
 // MULTIPLE_MATCHES: more than one draft or order carries one reference tag (needs the owner; never picked automatically).
 export type DraftOrderErrorKind='TIMEOUT'|'NETWORK'|'HTTP'|'INVALID_RESPONSE'|'NOT_EXECUTED'|'AUTH'|'NOT_SENT'|'SCOPE_MISSING'|'MULTIPLE_MATCHES';
 export class ShopifyDraftOrderError extends Error {
@@ -35,6 +35,8 @@ export class ShopifyDraftOrderError extends Error {
 // Each entry is satisfied by any one of its scopes. read_products: every draft read asks for lineItems.variant{id}, which
 // Shopify withholds without it; a draft created without it could not be read back or found again (left CREATING).
 export const DRAFT_REQUIRED_SCOPES:readonly (readonly string[])[]=[['write_draft_orders'],['read_products','write_products']];
+// Deleting needs only write_draft_orders: a lost read_products must never stop a cancelled or expired draft from being deleted.
+export const DRAFT_DELETE_SCOPES:readonly (readonly string[])[]=[['write_draft_orders']];
 export const DRAFT_TAG_PREFIX='gd-draft-';
 // Our own reference per draft (a later migration stores it uniquely). Lowercase letters and digits, so the tag
 // (prefix + reference) stays within 40 characters and needs no quoting in a search query.
@@ -144,7 +146,7 @@ const deleteCode=(messages:string[]):'CHECKOUT_IN_PROGRESS'|'COMPLETED'|'NOT_FOU
 
 export class ShopifyDraftOrders implements DraftOrderGateway {
  private auth:ShopifyAdminAuth;
- private access:Promise<void>|null=null;
+ private access:Promise<Set<string>>|null=null;
  constructor(private settings:DraftOrdersSettings,private http:typeof fetch=fetch,private timeoutMs=15000,auth?:ShopifyAdminAuth,private now:()=>number=()=>Date.now()){
   this.auth=auth??new ShopifyAdminAuth({domain:settings.domain,clientId:settings.clientId,clientSecret:settings.clientSecret},http,timeoutMs);
  }
@@ -184,16 +186,19 @@ export class ShopifyDraftOrders implements DraftOrderGateway {
    return body.data;
   }finally{clearTimeout(timer);}
  }
- /** Fails closed (SCOPE_MISSING) unless the installation holds every DRAFT_REQUIRED_SCOPES entry. A success is cached. */
- checkAccess(){
+ /** Fails closed (SCOPE_MISSING) unless the installation holds every entry of required (default: what creating needs).
+  *  The scope list is cached only once it satisfies DRAFT_REQUIRED_SCOPES, so a newly approved scope is seen at once. */
+ async checkAccess(required:readonly (readonly string[])[]=DRAFT_REQUIRED_SCOPES){
   if(!this.access)this.access=(async()=>{
    const data=await this.graphql('accessScopes',SCOPES,{});
    const list=data.currentAppInstallation?.accessScopes;
    if(!Array.isArray(list)||!list.every((s:any)=>typeof s?.handle==='string'))throw new ShopifyDraftOrderError('INVALID_RESPONSE','accessScopes');
-   const held=new Set(list.map((s:any)=>s.handle));
-   if(DRAFT_REQUIRED_SCOPES.some(any=>!any.some(scope=>held.has(scope))))throw new ShopifyDraftOrderError('SCOPE_MISSING','accessScopes');
+   return new Set<string>(list.map((s:any)=>s.handle));
   })().catch(error=>{this.access=null;throw error;});
-  return this.access;
+  const pending=this.access,held=await pending;
+  const holds=(list:readonly (readonly string[])[])=>list.every(any=>any.some(scope=>held.has(scope)));
+  if(!holds(DRAFT_REQUIRED_SCOPES)&&this.access===pending)this.access=null;
+  if(!holds(required))throw new ShopifyDraftOrderError('SCOPE_MISSING','accessScopes');
  }
  private snapshot(node:any,operation:string):DraftSnapshot{
   const bad=()=>new ShopifyDraftOrderError('INVALID_RESPONSE',operation);
@@ -290,7 +295,7 @@ export class ShopifyDraftOrders implements DraftOrderGateway {
  }
  async deleteDraft(id:string,notAfter?:number):Promise<DraftDeleteOutcome>{
   if(!DRAFT_ID.test(id))throw Error('Invalid draft order id');
-  await this.checkAccess();
+  await this.checkAccess(DRAFT_DELETE_SCOPES);
   const data=await this.graphql('draftOrderDelete',DELETE,{input:{id}},true,notAfter);
   const payload=data.draftOrderDelete;
   if(!payload||!Array.isArray(payload.userErrors))throw new ShopifyDraftOrderError('INVALID_RESPONSE','draftOrderDelete');
