@@ -42,7 +42,7 @@ function fakeShopify(handlers:Record<string,((v:any)=>Response|Promise<Response>
  const client=new ShopifyDraftOrders({domain:'example.myshopify.com',clientId:'client-id-test',clientSecret:'client-secret-not-real-0000',version:'2026-10'},http,200,auth,()=>NOW);
  return {client,sent,get invalidated(){return invalidated;},ops:()=>sent.map(s=>s.operation)};
 }
-const withScope=(extra:Record<string,any>={})=>({GroupDeliveryDraftScopes:()=>ok(scopes('write_orders','write_draft_orders')),...extra});
+const withScope=(extra:Record<string,any>={})=>({GroupDeliveryDraftScopes:()=>ok(scopes('read_products','write_orders','write_draft_orders')),...extra});
 const kind=(k:string,ambiguous?:boolean)=>(e:any)=>{
  assert.ok(e instanceof ShopifyDraftOrderError,'a ShopifyDraftOrderError');assert.equal(e.kind,k);
  if(ambiguous!==undefined)assert.equal(e.ambiguous,ambiguous,'ambiguous flag for '+k);
@@ -70,11 +70,23 @@ test('createDraft sends business data only: variants, fixed custom shipping, ref
  assert.equal(d.linesTruncated,false);assert.equal(d.order,null);assert.equal(d.currency,'ILS');
 });
 
-test('scope: write_draft_orders is required before any mutation; success is cached, ACCESS_DENIED clears it',async()=>{
+test('scope: write_draft_orders and read_products are required before any mutation; success is cached, ACCESS_DENIED clears it',async()=>{
  const missing=fakeShopify({GroupDeliveryDraftScopes:()=>ok(scopes('write_orders'))});
  await assert.rejects(missing.client.createDraft(input()),kind('SCOPE_MISSING',false));
  await assert.rejects(missing.client.deleteDraft(DRAFT),kind('SCOPE_MISSING',false));
  assert.deepEqual(missing.ops(),['GroupDeliveryDraftScopes','GroupDeliveryDraftScopes'],'no mutation sent; a failed check is not cached');
+ // Regression (production 2026-12-09): without read_products the draft was created but could not be read back.
+ const noProducts=fakeShopify({GroupDeliveryDraftScopes:()=>ok(scopes('write_orders','write_draft_orders'))});
+ await assert.rejects(noProducts.client.createDraft(input()),kind('SCOPE_MISSING',false));
+ assert.deepEqual(noProducts.ops(),['GroupDeliveryDraftScopes'],'no draft created without read_products');
+ // ...but deletion (owner cancel, expired deadline) still works: a payable draft is never stranded by a lost read_products.
+ const deleteOnly=fakeShopify({GroupDeliveryDraftScopes:()=>ok(scopes('write_orders','write_draft_orders')),
+  GroupDeliveryDraftDelete:()=>ok({data:{draftOrderDelete:{deletedId:DRAFT,userErrors:[]}}})});
+ assert.deepEqual(await deleteOnly.client.deleteDraft(DRAFT),{state:'DELETED'});
+ assert.deepEqual(deleteOnly.ops(),['GroupDeliveryDraftScopes','GroupDeliveryDraftDelete']);
+ const writeProducts=fakeShopify({GroupDeliveryDraftScopes:()=>ok(scopes('write_products','write_draft_orders')),
+  GroupDeliveryDraftCreate:()=>ok({data:{draftOrderCreate:{draftOrder:draftNode(),userErrors:[]}}})});
+ assert.equal((await writeProducts.client.createDraft(input())).state,'CREATED','write_products implies read access');
  const f=fakeShopify(withScope({
   GroupDeliveryDraftCreate:[()=>ok({data:{draftOrderCreate:{draftOrder:draftNode(),userErrors:[]}}}),
    ()=>ok({data:{draftOrderCreate:null},errors:[{message:'denied',extensions:{code:'ACCESS_DENIED'}}]})],

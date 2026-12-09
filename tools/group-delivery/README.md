@@ -502,7 +502,7 @@ These were checked against the v11 OpenAPI (`https://secure.cardcom.solutions/sw
 
 ## Shopify invoices for approved groups (Draft Orders, off by default)
 
-`DRAFT_INVOICES_ENABLED=true` (with the Shopify client credentials and the `write_draft_orders` scope) adds a "חשבוניות תשלום ב־Shopify" section to the group page of approved groups without cards (`src/draft-invoices.ts`, `src/invoices-page.ts`, migrations 030 and 031).
+`DRAFT_INVOICES_ENABLED=true` (with the Shopify client credentials and the `write_draft_orders` and `read_products` scopes; without either, issuing fails closed with SCOPE_MISSING) adds a "חשבוניות תשלום ב־Shopify" section to the group page of approved groups without cards (`src/draft-invoices.ts`, `src/invoices-page.ts`, migrations 030 and 031).
 
 - The owner sets one shipping amount per group, then issues one invoice per order (or all at once). The shipping amount is stored on the group and is the only one an invoice can carry. It cannot change once invoices exist; a request that names an amount is refused.
 - The default deadline is 48 hours (`DRAFT_INVOICE_PAY_HOURS`); the owner may choose 1 to 336 hours. A deadline is never extended: to change it, cancel the invoice and issue a new one.
