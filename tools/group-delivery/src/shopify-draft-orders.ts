@@ -23,7 +23,7 @@ import {ShopifyAdminAuth,ShopifyAuthError} from './shopify-auth.js';
 
 export interface DraftOrdersSettings {domain:string;clientId:string;clientSecret:string;version:string}
 // Same meaning as shopify-orders.ts OrderErrorKind, plus:
-// SCOPE_MISSING: the app lacks write_draft_orders (nothing sent; fail closed, not retried automatically).
+// SCOPE_MISSING: the app lacks write_draft_orders or read_products (nothing sent; fail closed, not retried automatically).
 // MULTIPLE_MATCHES: more than one draft or order carries one reference tag (needs the owner; never picked automatically).
 export type DraftOrderErrorKind='TIMEOUT'|'NETWORK'|'HTTP'|'INVALID_RESPONSE'|'NOT_EXECUTED'|'AUTH'|'NOT_SENT'|'SCOPE_MISSING'|'MULTIPLE_MATCHES';
 export class ShopifyDraftOrderError extends Error {
@@ -32,7 +32,9 @@ export class ShopifyDraftOrderError extends Error {
  get ambiguous(){return ['TIMEOUT','NETWORK','HTTP','INVALID_RESPONSE'].includes(this.kind);}
 }
 
-export const DRAFT_REQUIRED_SCOPE='write_draft_orders';
+// Each entry is satisfied by any one of its scopes. read_products: every draft read asks for lineItems.variant{id}, which
+// Shopify withholds without it; a draft created without it could not be read back or found again (left CREATING).
+export const DRAFT_REQUIRED_SCOPES:readonly (readonly string[])[]=[['write_draft_orders'],['read_products','write_products']];
 export const DRAFT_TAG_PREFIX='gd-draft-';
 // Our own reference per draft (a later migration stores it uniquely). Lowercase letters and digits, so the tag
 // (prefix + reference) stays within 40 characters and needs no quoting in a search query.
@@ -182,13 +184,14 @@ export class ShopifyDraftOrders implements DraftOrderGateway {
    return body.data;
   }finally{clearTimeout(timer);}
  }
- /** Fails closed (SCOPE_MISSING) unless the installation holds write_draft_orders. A success is cached. */
+ /** Fails closed (SCOPE_MISSING) unless the installation holds every DRAFT_REQUIRED_SCOPES entry. A success is cached. */
  checkAccess(){
   if(!this.access)this.access=(async()=>{
    const data=await this.graphql('accessScopes',SCOPES,{});
    const list=data.currentAppInstallation?.accessScopes;
    if(!Array.isArray(list)||!list.every((s:any)=>typeof s?.handle==='string'))throw new ShopifyDraftOrderError('INVALID_RESPONSE','accessScopes');
-   if(!list.some((s:any)=>s.handle===DRAFT_REQUIRED_SCOPE))throw new ShopifyDraftOrderError('SCOPE_MISSING','accessScopes');
+   const held=new Set(list.map((s:any)=>s.handle));
+   if(DRAFT_REQUIRED_SCOPES.some(any=>!any.some(scope=>held.has(scope))))throw new ShopifyDraftOrderError('SCOPE_MISSING','accessScopes');
   })().catch(error=>{this.access=null;throw error;});
   return this.access;
  }
